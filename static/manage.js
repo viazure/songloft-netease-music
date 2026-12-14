@@ -219,25 +219,30 @@ async function openThroughTrack(sourceId, kind) {
   }
 }
 
-function artistLink(song) {
-  const artistId = validCatalogId(song.artists?.find(entry => entry.id)?.id || song.artistId);
-  const throughTrack = !artistId && validCatalogId(song.sourceId);
-  if ((!artistId && !throughTrack) || !song.artist) {
-    const text = document.createElement('div');
-    text.className = 'track-artist';
-    text.textContent = song.artist || '未知艺术家';
-    text.title = text.textContent;
-    return text;
-  }
+function artistLinkButton(name, action) {
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = 'track-artist track-link';
-  button.textContent = song.artist;
-  button.title = song.artist;
-  button.addEventListener('click', () => artistId
-    ? openArtistDetail(artistId)
-    : void openThroughTrack(song.sourceId, 'artist'));
+  button.className = 'track-link';
+  button.textContent = name;
+  button.title = name;
+  button.addEventListener('click', action);
   return button;
+}
+
+function appendTrackArtists(element, song) {
+  const artists = song.artists?.length ? song.artists : [{ name: song.artist || '未知艺术家' }];
+  artists.forEach((artist, index) => {
+    if (index) element.append(' & ');
+    const artistId = validCatalogId(artist.id)
+      || (artists.length === 1 ? validCatalogId(song.artistId) : 0);
+    if (artistId) {
+      element.append(artistLinkButton(artist.name, () => openArtistDetail(artistId)));
+    } else if (artists.length === 1 && song.artist && validCatalogId(song.sourceId)) {
+      element.append(artistLinkButton(artist.name, () => void openThroughTrack(song.sourceId, 'artist')));
+    } else {
+      element.append(artist.name);
+    }
+  });
 }
 
 function albumLink(song, className) {
@@ -275,7 +280,9 @@ function trackRow(song, index, playOnSpeaker, catalogTrack = false) {
   title.className = 'track-title';
   title.textContent = song.title || '未命名歌曲';
   title.title = title.textContent;
-  const artist = artistLink(song);
+  const artist = document.createElement('div');
+  artist.className = 'track-artist';
+  appendTrackArtists(artist, song);
   const durationText = formatTime(song.duration);
   const compactMeta = document.createElement('div');
   compactMeta.className = 'track-meta-compact';
@@ -413,17 +420,22 @@ searchLibrary.addEventListener('keydown', event => {
 function appendSearchMetaLinks(container, song) {
   const parts = [];
   if (song.artist) {
-    const artistId = song.artists?.find(entry => entry.id)?.id || song.artistId;
-    if (artistId) {
-      const link = document.createElement('button');
-      link.type = 'button';
-      link.className = 'search-link';
-      link.textContent = song.artist;
-      link.addEventListener('click', () => openArtistDetail(artistId));
-      parts.push(link);
-    } else {
-      parts.push(document.createTextNode(song.artist));
-    }
+    const artists = song.artists?.length ? song.artists : [{ name: song.artist }];
+    artists.forEach((artist, index) => {
+      if (index) parts.push(document.createTextNode(' & '));
+      const artistId = validCatalogId(artist.id)
+        || (artists.length === 1 ? validCatalogId(song.artistId) : 0);
+      if (artistId) {
+        const link = document.createElement('button');
+        link.type = 'button';
+        link.className = 'search-link';
+        link.textContent = artist.name;
+        link.addEventListener('click', () => openArtistDetail(artistId));
+        parts.push(link);
+      } else {
+        parts.push(document.createTextNode(artist.name));
+      }
+    });
   }
   if (song.album) {
     if (parts.length) parts.push(document.createTextNode(' · '));

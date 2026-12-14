@@ -1,5 +1,6 @@
 import { audioUrls, beginLogin, checkLogin, createDeviceId, dailySongs, NeteaseError,
-  accountPlaylists, personalRadio, playlistTracks, searchArtistPortrait, searchSongs } from './netease.mjs';
+  accountPlaylists, albumDetail, artistDetail, personalRadio, playlistTracks, searchAlbumsPage,
+  searchArtistPortrait, searchArtistsPage, searchSongs, searchSongsPage } from './netease.mjs';
 import { artistCreditKey, hasArtistCredit } from './artist-identity.mjs';
 import { recommendationDay } from './selection.mjs';
 import { voiceSongMatches } from './voice-search.mjs';
@@ -229,11 +230,39 @@ function requireSession(): Session {
   return session;
 }
 
-export async function searchCloud(keyword: string) {
+export async function searchCloud(keyword: string, offset = 0) {
   const active = requireSession();
-  const songs = await searchSongs(keyword, active);
+  const page = await searchSongsPage(keyword, active, offset);
   if (session !== active || !active.cookies.MUSIC_U) throw new NeteaseError('login_required');
-  return songs;
+  return page;
+}
+
+export async function searchCloudAlbums(keyword: string, offset = 0) {
+  const active = requireSession();
+  const page = await searchAlbumsPage(keyword, active, offset);
+  if (session !== active || !active.cookies.MUSIC_U) throw new NeteaseError('login_required');
+  return page;
+}
+
+export async function searchCloudArtists(keyword: string, offset = 0) {
+  const active = requireSession();
+  const page = await searchArtistsPage(keyword, active, offset);
+  if (session !== active || !active.cookies.MUSIC_U) throw new NeteaseError('login_required');
+  return page;
+}
+
+export async function loadAlbum(id: number) {
+  const active = requireSession();
+  const detail = await albumDetail(id, active);
+  if (session !== active || !active.cookies.MUSIC_U) throw new NeteaseError('login_required');
+  return detail;
+}
+
+export async function loadArtist(id: number) {
+  const active = requireSession();
+  const detail = await artistDetail(id, active);
+  if (session !== active || !active.cookies.MUSIC_U) throw new NeteaseError('login_required');
+  return detail;
 }
 
 export async function artistPortraits(names: string[]) {

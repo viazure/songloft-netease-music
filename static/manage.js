@@ -7,6 +7,7 @@ const voiceText = get('voice-status');
 const loginButton = get('cloud-login');
 const refreshButton = get('cloud-refresh');
 const playButton = get('play-list');
+const hostPlayButton = get('play-host-list');
 const panel = get('daily-songs');
 const ownPanel = get('own-songs');
 const radioPanel = get('radio-panel');
@@ -25,7 +26,17 @@ const dialog = get('login-dialog');
 const code = get('login-code');
 const loginStatus = get('login-status');
 const newCode = get('new-code');
-const tabs = [...document.querySelectorAll('[role="tab"]')];
+const detailDialog = get('detail-dialog');
+const detailKind = get('detail-kind');
+const detailHeading = get('detail-heading');
+const detailMeta = get('detail-meta');
+const detailActions = get('detail-actions');
+const detailPlayHost = get('detail-play-host');
+const detailPlaySpeaker = get('detail-play-speaker');
+const detailStatus = get('detail-status');
+const detailBody = get('detail-body');
+const tabs = [...document.querySelectorAll('.library [role="tab"]')];
+const searchTypeTabs = [...document.querySelectorAll('.search-type')];
 const searchForm = get('cloud-search');
 const searchLibrary = get('search-library');
 const searchToggle = get('search-toggle');
@@ -34,6 +45,17 @@ const searchKeyword = get('search-keyword');
 const searchButton = get('search-button');
 const searchFeedback = get('search-feedback');
 const searchResults = get('search-results');
+const syncSection = get('sync-selection');
+const syncNote = get('sync-note');
+const syncStatus = get('sync-status');
+const syncOwnList = get('sync-own-list');
+const syncFavList = get('sync-fav-list');
+const syncSave = get('sync-save');
+const syncFilter = get('sync-filter');
+const syncSelectVisible = get('sync-select-visible');
+const syncClear = get('sync-clear');
+const syncSelectedOnly = get('sync-selected-only');
+const searchMore = get('search-more');
 const webPlayer = get('web-player');
 const webAudio = get('web-audio');
 const nowPlaying = get('now-playing');
@@ -46,6 +68,7 @@ const moreTracksButton = get('show-more-tracks');
 
 let data;
 let source = 'netease';
+let searchType = 'song';
 let busy = false;
 let loginAttempt = 0;
 let pollTimer;
@@ -60,14 +83,55 @@ let displayedPlaylistId = 0;
 let availablePlaylists = [];
 let playlistLoadError = '';
 let playlistSession = 0;
+let syncDraft = new Set();
+let syncDirty = false;
+let syncSelectedOnlyMode = false;
+let syncFilterText = '';
+let syncVisibleIds = [];
+let searchAccumulated = { songs: [], albums: [], artists: [] };
+let searchOffset = 0;
+let searchHasMore = false;
+let searchTotal = 0;
+let searchLastKeyword = '';
+let detailContext = null;
 const selectedPlaylists = new Map();
 const firstPlaylistCaches = new Map();
+const HOST_UNAVAILABLE_MESSAGE = '宿主播放器不可用。请在 Songloft 客户端的插件页内打开后再整单播放；当前标签页仍可使用单曲「本地播放」。';
 
 const isPlaylistSource = () => source === 'own' || source === 'favorites';
 let radioLoadedAt = 0;
 let radioRequest = 0;
 const playlistFreshness = 4 * 60 * 1000;
 const radioFreshness = 60 * 1000;
+
+function hostPlayerAvailable() {
+  try {
+    return !!(host.host?.isAvailable?.() && typeof host.player?.setQueue === 'function');
+  } catch {
+    return false;
+  }
+}
+
+async function playHostPlan(plan) {
+  if (!hostPlayerAvailable()) {
+    const error = new Error('host_unavailable');
+    throw error;
+  }
+  if (plan.mode === 'playlist' && plan.playlistId && typeof host.player.playPlaylistById === 'function') {
+    await host.player.playPlaylistById(plan.playlistId);
+    return;
+  }
+  if (!plan.songIds?.length) throw new Error('empty_queue');
+  const options = { startIndex: 0 };
+  if (plan.playlistId) options.sourcePlaylistId = plan.playlistId;
+  await host.player.setQueue(plan.songIds, options);
+}
+
+function showDetailStatus(message, error = false) {
+  detailStatus.hidden = !message;
+  detailStatus.textContent = message;
+  detailStatus.dataset.state = error ? 'error' : '';
+}
 
 function setTheme(theme) {
   document.documentElement.dataset.dailyTheme = theme === 'light' ? 'light' : 'dark';
@@ -123,6 +187,42 @@ function coverThumbnail(cover, className) {
   return art;
 }
 
+function artistLink(song) {
+  const artistId = song.artists?.find(entry => entry.id)?.id || song.artistId;
+  if (!artistId || !song.artist) {
+    const text = document.createElement('div');
+    text.className = 'track-artist';
+    text.textContent = song.artist || '未知艺术家';
+    text.title = text.textContent;
+    return text;
+  }
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'track-artist track-link';
+  button.textContent = song.artist;
+  button.title = song.artist;
+  button.addEventListener('click', () => openArtistDetail(artistId));
+  return button;
+}
+
+function albumLink(song, className) {
+  if (!song.album) return null;
+  if (!song.albumId) {
+    const text = document.createElement(className ? 'span' : 'div');
+    if (className) text.className = className;
+    text.textContent = song.album;
+    text.title = song.album;
+    return text;
+  }
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = (className || '') + ' track-link';
+  button.textContent = song.album;
+  button.title = song.album;
+  button.addEventListener('click', () => openAlbumDetail(song.albumId));
+  return button;
+}
+
 function trackRow(song, index, playOnSpeaker, catalogTrack = false) {
   const row = document.createElement('tr');
   const position = row.insertCell();
@@ -136,20 +236,12 @@ function trackRow(song, index, playOnSpeaker, catalogTrack = false) {
   title.className = 'track-title';
   title.textContent = song.title || '未命名歌曲';
   title.title = title.textContent;
-  const artist = document.createElement('div');
-  artist.className = 'track-artist';
-  artist.textContent = song.artist || '未知艺术家';
-  artist.title = artist.textContent;
+  const artist = artistLink(song);
   const durationText = formatTime(song.duration);
   const compactMeta = document.createElement('div');
   compactMeta.className = 'track-meta-compact';
-  if (song.album) {
-    const compactAlbum = document.createElement('span');
-    compactAlbum.className = 'track-album-compact';
-    compactAlbum.textContent = song.album;
-    compactAlbum.title = song.album;
-    compactMeta.append(compactAlbum);
-  }
+  const compactAlbum = albumLink(song, 'track-album-compact');
+  if (compactAlbum) compactMeta.append(compactAlbum);
   const compactDuration = document.createElement('span');
   compactDuration.className = 'track-duration-compact';
   compactDuration.textContent = durationText;
@@ -159,7 +251,8 @@ function trackRow(song, index, playOnSpeaker, catalogTrack = false) {
   songCell.append(identity);
   const album = row.insertCell();
   album.className = 'album-column';
-  album.textContent = song.album || '—';
+  const albumNode = albumLink(song) || document.createTextNode('—');
+  album.append(albumNode);
   if (song.album) album.title = song.album;
   const duration = row.insertCell();
   duration.className = 'time-column';
@@ -225,6 +318,14 @@ function render() {
   loginLink.hidden = true;
   retry.hidden = true;
   renderTracks();
+  renderSyncSelection();
+}
+
+function hostListEnabled() {
+  if (busy || playingPlaylist) return false;
+  if (isPlaylistSource()) return !playlistsSelect.disabled && !!Number(playlistsSelect.value);
+  if (source === 'radio') return false;
+  return !!data?.[source]?.songs?.length && (source !== 'netease' || data.netease.authorized);
 }
 
 function updateButtons() {
@@ -234,9 +335,18 @@ function updateButtons() {
     ? playlistsSelect.disabled || loadingPlaylists || playingPlaylist
     : source === 'radio' ? !data?.netease.authorized || loadingRadio
       : !data?.[source]?.songs.length || (source === 'netease' && !data.netease.authorized));
+  hostPlayButton.disabled = !hostListEnabled();
+  hostPlayButton.hidden = source === 'radio';
   const unavailable = !data?.netease.authorized;
   searchKeyword.disabled = unavailable;
   searchButton.disabled = unavailable || searchBusy;
+  if (searchMore) searchMore.disabled = unavailable || searchBusy || !searchHasMore;
+  syncSave.disabled = unavailable || busy || !syncDirty;
+  syncFilter.disabled = unavailable || busy;
+  syncSelectVisible.disabled = unavailable || busy || !syncVisibleIds.length;
+  syncClear.disabled = unavailable || busy || !syncDraft.size;
+  if (syncSelectedOnly) syncSelectedOnly.disabled = unavailable || busy;
+  syncSection.hidden = !data?.netease.authorized;
 }
 
 function showSearchStatus(message, isError = false) {
@@ -258,41 +368,214 @@ searchLibrary.addEventListener('keydown', event => {
   setSearchExpanded(false);
   searchToggle.focus();
 });
-document.addEventListener('pointerdown', event => {
-  if (!searchPopover.hidden && !searchLibrary.contains(event.target)) setSearchExpanded(false);
-});
 
-function renderSearchResults(songs) {
-  const fragment = document.createDocumentFragment();
-  for (const song of songs) {
-    const row = document.createElement('li');
-    row.className = 'search-result';
-    const cover = coverThumbnail(song.cover, 'search-cover');
-    const text = document.createElement('div');
-    const title = document.createElement('p');
-    title.className = 'search-title';
-    title.textContent = song.title;
-    const detail = document.createElement('p');
-    detail.className = 'search-meta';
-    detail.textContent = [song.artist, song.album, song.vip ? 'VIP' : ''].filter(Boolean).join(' · ');
-    text.append(title, detail);
-
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    for (const [target, label] of [['browser', '本地播放'], ['speaker', '音箱播放']]) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'action';
-      button.textContent = label;
-      button.setAttribute('aria-label', target === 'speaker' ? '在音箱播放' + song.title : '播放' + song.title);
-      button.addEventListener('click', () => playSearchResult(song, target, button));
-      actions.append(button);
+function appendSearchMetaLinks(container, song) {
+  const parts = [];
+  if (song.artist) {
+    const artistId = song.artists?.find(entry => entry.id)?.id || song.artistId;
+    if (artistId) {
+      const link = document.createElement('button');
+      link.type = 'button';
+      link.className = 'search-link';
+      link.textContent = song.artist;
+      link.addEventListener('click', () => openArtistDetail(artistId));
+      parts.push(link);
+    } else {
+      parts.push(document.createTextNode(song.artist));
     }
-    row.append(cover, text, actions);
-    fragment.append(row);
   }
+  if (song.album) {
+    if (parts.length) parts.push(document.createTextNode(' · '));
+    if (song.albumId) {
+      const link = document.createElement('button');
+      link.type = 'button';
+      link.className = 'search-link';
+      link.textContent = song.album;
+      link.addEventListener('click', () => openAlbumDetail(song.albumId));
+      parts.push(link);
+    } else {
+      parts.push(document.createTextNode(song.album));
+    }
+  }
+  if (song.vip) {
+    if (parts.length) parts.push(document.createTextNode(' · '));
+    parts.push(document.createTextNode('VIP'));
+  }
+  container.replaceChildren(...parts);
+}
+
+function searchResultCount() {
+  if (searchType === 'album') return searchAccumulated.albums.length;
+  if (searchType === 'artist') return searchAccumulated.artists.length;
+  return searchAccumulated.songs.length;
+}
+
+function updateSearchMoreButton() {
+  if (!searchMore) return;
+  searchMore.hidden = !searchHasMore;
+  searchMore.disabled = searchBusy || !searchHasMore;
+  searchMore.textContent = searchBusy ? '加载中…' : '加载更多';
+}
+
+function renderSearchResults(append = false) {
+  const fragment = document.createDocumentFragment();
+  if (searchType === 'album') {
+    for (const album of searchAccumulated.albums) {
+      const row = document.createElement('li');
+      row.className = 'search-result';
+      const text = document.createElement('div');
+      const title = document.createElement('p');
+      title.className = 'search-title';
+      title.textContent = album.title;
+      const detail = document.createElement('p');
+      detail.className = 'search-meta';
+      detail.textContent = [album.artist, album.songCount ? album.songCount + ' 首' : ''].filter(Boolean).join(' · ');
+      text.append(title, detail);
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'action';
+      open.textContent = '查看专辑';
+      open.addEventListener('click', () => openAlbumDetail(album.id));
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      actions.append(open);
+      row.append(coverThumbnail(album.cover, 'search-cover'), text, actions);
+      fragment.append(row);
+    }
+  } else if (searchType === 'artist') {
+    for (const artist of searchAccumulated.artists) {
+      const row = document.createElement('li');
+      row.className = 'search-result';
+      const text = document.createElement('div');
+      const title = document.createElement('p');
+      title.className = 'search-title';
+      title.textContent = artist.name;
+      const detail = document.createElement('p');
+      detail.className = 'search-meta';
+      detail.textContent = [artist.albumCount != null ? artist.albumCount + ' 张专辑' : '',
+        artist.songCount != null ? artist.songCount + ' 首' : ''].filter(Boolean).join(' · ');
+      text.append(title, detail);
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'action';
+      open.textContent = '查看歌手';
+      open.addEventListener('click', () => openArtistDetail(artist.id));
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      actions.append(open);
+      row.append(coverThumbnail(artist.cover, 'search-cover'), text, actions);
+      fragment.append(row);
+    }
+  } else {
+    for (const song of searchAccumulated.songs) {
+      const row = document.createElement('li');
+      row.className = 'search-result';
+      const text = document.createElement('div');
+      const title = document.createElement('p');
+      title.className = 'search-title';
+      title.textContent = song.title;
+      const detail = document.createElement('p');
+      detail.className = 'search-meta';
+      appendSearchMetaLinks(detail, song);
+      text.append(title, detail);
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      for (const [target, label] of [['browser', '本地播放'], ['speaker', '音箱播放']]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'action';
+        button.textContent = label;
+        button.setAttribute('aria-label', target === 'speaker' ? '在音箱播放' + song.title : '播放' + song.title);
+        button.addEventListener('click', () => playSearchResult(song, target, button));
+        actions.append(button);
+      }
+      row.append(coverThumbnail(song.cover, 'search-cover'), text, actions);
+      fragment.append(row);
+    }
+  }
+  const count = fragment.childNodes.length;
   searchResults.replaceChildren(fragment);
-  searchResults.hidden = !songs.length;
+  searchResults.hidden = count === 0;
+  updateSearchMoreButton();
+  void append;
+}
+
+function mergeSearchPage(result, reset) {
+  const songs = result?.songs || [];
+  const albums = result?.albums || [];
+  const artists = result?.artists || [];
+  if (reset) {
+    searchAccumulated = { songs: [...songs], albums: [...albums], artists: [...artists] };
+  } else if (searchType === 'album') {
+    searchAccumulated.albums.push(...albums);
+  } else if (searchType === 'artist') {
+    searchAccumulated.artists.push(...artists);
+  } else {
+    searchAccumulated.songs.push(...songs);
+  }
+  const pageLen = searchType === 'album' ? albums.length
+    : searchType === 'artist' ? artists.length : songs.length;
+  const pageOffset = Number(result?.offset) || 0;
+  const pageLimit = Number(result?.limit) || pageLen || 30;
+  searchOffset = pageOffset + pageLen;
+  searchTotal = Number(result?.total) || searchResultCount();
+  searchHasMore = Boolean(result?.hasMore) || (searchOffset < searchTotal && pageLen >= pageLimit);
+}
+
+function showSearchPageStatus() {
+  const count = searchResultCount();
+  if (!count) {
+    showSearchStatus(searchType === 'album' ? '没有找到专辑。'
+      : searchType === 'artist' ? '没有找到歌手。' : '没有找到歌曲，试试歌名加歌手。');
+    return;
+  }
+  if (searchHasMore) {
+    showSearchStatus('已显示 ' + count + ' / ' + searchTotal);
+  } else if (searchTotal > count) {
+    showSearchStatus('已显示全部 ' + count + ' 条（共约 ' + searchTotal + '）');
+  } else {
+    showSearchStatus(searchTotal > 30 ? '已显示全部 ' + count + ' 条' : '');
+  }
+}
+
+async function runCloudSearch({ append = false } = {}) {
+  const keyword = (append ? searchLastKeyword : searchKeyword.value.trim());
+  if (searchBusy || !data?.netease.authorized || !keyword) return;
+  searchBusy = true;
+  updateButtons();
+  updateSearchMoreButton();
+  if (!append) {
+    searchAccumulated = { songs: [], albums: [], artists: [] };
+    searchOffset = 0;
+    searchHasMore = false;
+    searchTotal = 0;
+    searchLastKeyword = keyword;
+    renderSearchResults();
+    showSearchStatus('正在搜索…');
+  } else {
+    showSearchStatus('正在加载更多…');
+  }
+  searchToggle.hidden = false;
+  setSearchExpanded(true);
+  try {
+    const result = await host.apiPost('/netease/search', {
+      keyword, type: searchType, offset: append ? searchOffset : 0,
+    });
+    mergeSearchPage(result || {}, !append);
+    renderSearchResults(append);
+    showSearchPageStatus();
+  } catch (error) {
+    if (!append) {
+      searchAccumulated = { songs: [], albums: [], artists: [] };
+      searchHasMore = false;
+      renderSearchResults();
+    }
+    showSearchStatus(searchFailure(error, append ? '加载更多失败，请稍后重试。' : '搜索失败，请稍后重试。'), true);
+  } finally {
+    searchBusy = false;
+    updateButtons();
+    updateSearchMoreButton();
+  }
 }
 
 function searchFailure(error, fallback) {
@@ -310,7 +593,7 @@ function closeWebPlayer() {
 }
 
 async function playInBrowser(song, catalogTrack = false) {
-  const useHostPlayer = host.host?.isAvailable() && typeof host.player?.setQueue === 'function';
+  const useHostPlayer = hostPlayerAvailable();
   const target = useHostPlayer ? 'player' : 'browser';
   const result = catalogTrack
     ? { songId: song.id, url: useHostPlayer ? '' : songloftResource('/api/v1/songs/' + song.id + '/play') }
@@ -370,33 +653,183 @@ async function playSearchResult(song, target, button) {
   }
 }
 
-searchForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  const keyword = searchKeyword.value.trim();
-  if (searchBusy || !data?.netease.authorized || !keyword) return;
-  searchBusy = true;
-  updateButtons();
-  renderSearchResults([]);
-  showSearchStatus('正在搜索…');
-  searchToggle.hidden = false;
-  setSearchExpanded(true);
-  try {
-    const { songs } = await host.apiPost('/netease/search', { keyword });
-    if (!Array.isArray(songs)) throw new Error('search_unavailable');
-    renderSearchResults(songs);
-    showSearchStatus(songs.length ? '' : '没有找到歌曲，试试歌名加歌手。');
-  } catch (error) {
-    showSearchStatus(searchFailure(error, '搜索失败，请稍后重试。'), true);
-  } finally {
-    searchBusy = false;
-    updateButtons();
+function selectSearchType(type) {
+  searchType = type;
+  for (const tab of searchTypeTabs) {
+    const selected = tab.dataset.searchType === type;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
   }
+  searchKeyword.placeholder = type === 'album' ? '输入专辑名或歌手'
+    : type === 'artist' ? '输入歌手名' : '输入歌名、专辑或歌手';
+}
+
+for (const tab of searchTypeTabs) {
+  tab.addEventListener('click', () => selectSearchType(tab.dataset.searchType));
+}
+
+searchForm.addEventListener('submit', event => {
+  event.preventDefault();
+  void runCloudSearch({ append: false });
+});
+
+if (searchMore) {
+  searchMore.addEventListener('click', () => {
+    if (!searchHasMore || searchBusy) return;
+    void runCloudSearch({ append: true });
+  });
+}
+
+function filteredSyncPlaylists(kind) {
+  const query = syncFilterText.trim().toLowerCase();
+  return availablePlaylists.filter(list => {
+    if ((list.kind ?? 'own') !== kind) return false;
+    if (syncSelectedOnlyMode && !syncDraft.has(list.id)) return false;
+    if (!query) return true;
+    return String(list.name || '').toLowerCase().includes(query);
+  });
+}
+
+function setSyncStatus(message, isError = false) {
+  syncStatus.hidden = !message;
+  syncStatus.textContent = message;
+  syncStatus.dataset.state = isError ? 'error' : '';
+  syncNote.hidden = !syncDraft.size;
+}
+
+function buildSyncPlaylistItem(list) {
+  const item = document.createElement('li');
+  item.className = 'sync-playlist-item';
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.value = String(list.id);
+  checkbox.checked = syncDraft.has(list.id);
+  checkbox.id = 'sync-list-' + list.id;
+  checkbox.addEventListener('change', () => {
+    if (checkbox.checked) syncDraft.add(list.id);
+    else syncDraft.delete(list.id);
+    syncDirty = true;
+    renderSyncSelection();
+  });
+  const label = document.createElement('label');
+  label.htmlFor = checkbox.id;
+  const name = document.createElement('span');
+  name.className = 'sync-name';
+  name.textContent = list.name;
+  name.title = list.name;
+  const meta = document.createElement('span');
+  meta.className = 'sync-meta';
+  meta.textContent = (list.count ?? 0) + ' 首';
+  const text = document.createElement('span');
+  text.className = 'sync-copy';
+  text.append(name, meta);
+  label.append(coverThumbnail(list.cover, 'sync-cover'), text);
+  item.append(checkbox, label);
+  return item;
+}
+
+function fillSyncColumn(panel, lists) {
+  const fragment = document.createDocumentFragment();
+  if (!lists.length) {
+    const empty = document.createElement('li');
+    empty.className = 'sync-playlist-empty';
+    empty.textContent = syncSelectedOnlyMode ? '没有已选歌单' : '暂无歌单';
+    fragment.append(empty);
+  } else {
+    for (const list of lists) fragment.append(buildSyncPlaylistItem(list));
+  }
+  panel.replaceChildren(fragment);
+}
+
+function renderSyncSelection() {
+  if (!data?.netease.authorized) {
+    syncSection.hidden = true;
+    return;
+  }
+  syncSection.hidden = false;
+  if (syncSelectedOnly) syncSelectedOnly.checked = syncSelectedOnlyMode;
+  const own = filteredSyncPlaylists('own');
+  const favorites = filteredSyncPlaylists('favorites');
+  syncVisibleIds = [...own, ...favorites].map(list => list.id);
+  fillSyncColumn(syncOwnList, own);
+  fillSyncColumn(syncFavList, favorites);
+  const total = availablePlaylists.length;
+  const shown = own.length + favorites.length;
+  if (!total) {
+    setSyncStatus(loadingPlaylists ? '正在读取歌单…' : '暂无歌单可同步。');
+  } else {
+    setSyncStatus('已选 ' + syncDraft.size + ' · 显示 ' + shown + '/' + total);
+  }
+  updateButtons();
+}
+
+if (syncSelectedOnly) {
+  syncSelectedOnly.addEventListener('change', () => {
+    syncSelectedOnlyMode = syncSelectedOnly.checked;
+    renderSyncSelection();
+  });
+}
+
+syncFilter.addEventListener('input', () => {
+  syncFilterText = syncFilter.value;
+  renderSyncSelection();
+});
+
+syncSelectVisible.addEventListener('click', () => {
+  for (const id of syncVisibleIds) syncDraft.add(id);
+  syncDirty = true;
+  renderSyncSelection();
+});
+
+syncClear.addEventListener('click', () => {
+  syncDraft.clear();
+  syncDirty = true;
+  renderSyncSelection();
+});
+
+syncSave.addEventListener('click', () => {
+  void operation('正在同步勾选的歌单…', async () => {
+    const selectedIds = [...syncDraft].map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
+    const result = await host.apiPost('/netease/playlists/sync-selection', { selectedIds });
+    syncDraft = new Set((result.selectedIds || selectedIds).map(Number));
+    syncDirty = false;
+    if (data) data.syncSelection = { ...(data.syncSelection || {}), selectedIds: [...syncDraft] };
+    const sync = result.playlistSync || {};
+    renderSyncSelection();
+    if (!selectedIds.length) {
+      setSyncStatus('已保存。当前不会同步任何歌单。');
+      alertStatus('已保存。当前不会同步任何歌单。');
+      return;
+    }
+    if (sync.error && sync.error !== 'nothing_selected') {
+      setSyncStatus('同步失败：' + sync.error, true);
+      alertStatus('同步失败：' + sync.error, 'error');
+      return;
+    }
+    if (sync.failed?.length) {
+      const message = '同步完成 ' + (sync.synced || 0) + '/' + (sync.total || 0)
+        + '，失败 ' + sync.failed.length + '：' + sync.failed.slice(0, 3).join('、')
+        + (sync.failed.length > 3 ? '…' : '');
+      setSyncStatus(message, true);
+      alertStatus(message, 'error');
+      return;
+    }
+    const message = '已同步 ' + (sync.synced || selectedIds.length) + ' 个歌单到 Songloft。';
+    setSyncStatus(message);
+    alertStatus(message);
+  }, error => {
+    const message = searchFailure(error, '保存或同步失败，请稍后重试。');
+    setSyncStatus(message, true);
+    return message;
+  });
 });
 
 async function load() {
   const result = await host.apiGet('/manage');
   if (!result?.netease || !result?.nas) throw new Error('manage_unavailable');
   data = result;
+  syncDraft = new Set(result.syncSelection?.selectedIds || []);
+  syncDirty = false;
   render();
   void loadPlaylists();
   if (source === 'radio') void loadRadioTracks();
@@ -448,6 +881,7 @@ async function loadPlaylists() {
       loadingPlaylists = false;
       updateButtons();
       renderPlaylistSelect();
+      renderSyncSelection();
     }
   }
 }
@@ -693,10 +1127,193 @@ function playRecommended(selected, songId) {
     return Object.entries(messages).find(([key]) => error.message.includes(key))?.[1] || '投放失败，请查看智能音箱是否在线，再重试。';
   });
 }
+async function playCurrentListOnHost() {
+  if (!hostListEnabled()) return;
+  if (!hostPlayerAvailable()) {
+    alertStatus(HOST_UNAVAILABLE_MESSAGE, 'error');
+    return;
+  }
+  await operation('正在准备整单到宿主机…', async () => {
+    const plan = isPlaylistSource()
+      ? await host.apiPost('/netease/playlists/host-queue', { id: Number(playlistsSelect.value) })
+      : await host.apiPost('/manage/host-queue', { source });
+    if (!plan?.songIds?.length && plan?.mode !== 'playlist') throw new Error(plan?.error || 'empty_queue');
+    closeWebPlayer();
+    await playHostPlan(plan);
+    alertStatus('已在宿主机开始播放整单。');
+  }, error => {
+    if (String(error?.message || '').includes('host_unavailable')) return HOST_UNAVAILABLE_MESSAGE;
+    return searchFailure(error, '整单本地播放失败，请稍后重试。');
+  });
+}
+
+hostPlayButton.addEventListener('click', () => { void playCurrentListOnHost(); });
 playButton.addEventListener('click', () => {
   if (isPlaylistSource()) return playOwnPlaylist();
   if (source === 'radio') return playRadio();
   return playRecommended(source);
+});
+
+async function openAlbumDetail(id) {
+  if (!id) return;
+  detailDialog.showModal();
+  detailKind.textContent = '专辑';
+  detailHeading.textContent = '正在读取专辑…';
+  detailMeta.textContent = '';
+  detailBody.replaceChildren();
+  detailActions.hidden = true;
+  showDetailStatus('正在读取专辑…');
+  try {
+    const detail = await host.apiGet('/netease/albums/detail?id=' + id);
+    detailContext = { kind: 'album', id: detail.id, title: detail.title, songs: detail.songs || [] };
+    detailHeading.textContent = detail.title || '专辑';
+    detailMeta.textContent = [detail.artist, detail.songs?.length ? detail.songs.length + ' 首' : '']
+      .filter(Boolean).join(' · ');
+    detailActions.hidden = !detail.songs?.length;
+    const list = document.createElement('ul');
+    list.className = 'detail-song-list';
+    for (const [index, song] of (detail.songs || []).entries()) {
+      const item = document.createElement('li');
+      item.className = 'detail-song-item';
+      const text = document.createElement('div');
+      text.textContent = (index + 1) + '. ' + song.title;
+      const meta = document.createElement('div');
+      meta.className = 'search-meta';
+      meta.textContent = [song.artist, formatTime(song.duration)].filter(Boolean).join(' · ');
+      text.append(meta);
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'action';
+      play.textContent = '本地播放';
+      play.addEventListener('click', () => playLibraryInBrowser(song, false));
+      item.append(text, play);
+      list.append(item);
+    }
+    detailBody.replaceChildren(list);
+    showDetailStatus();
+  } catch (error) {
+    detailContext = null;
+    showDetailStatus(searchFailure(error, '无法读取专辑。'), true);
+  }
+}
+
+async function openArtistDetail(id) {
+  if (!id) return;
+  detailDialog.showModal();
+  detailKind.textContent = '歌手';
+  detailHeading.textContent = '正在读取歌手…';
+  detailMeta.textContent = '';
+  detailBody.replaceChildren();
+  detailActions.hidden = true;
+  showDetailStatus('正在读取歌手…');
+  try {
+    const detail = await host.apiGet('/netease/artists/detail?id=' + id);
+    detailContext = { kind: 'artist', id: detail.id, title: detail.name, songs: detail.songs || [] };
+    detailHeading.textContent = detail.name || '歌手';
+    detailMeta.textContent = [
+      detail.albums?.length ? detail.albums.length + ' 张专辑' : '',
+      detail.songs?.length ? detail.songs.length + ' 首热门' : '',
+    ].filter(Boolean).join(' · ');
+    const fragment = document.createDocumentFragment();
+    if (detail.albums?.length) {
+      const heading = document.createElement('h3');
+      heading.textContent = '专辑';
+      heading.style.fontSize = '15px';
+      fragment.append(heading);
+      const albums = document.createElement('ul');
+      albums.className = 'detail-album-list';
+      for (const album of detail.albums) {
+        const item = document.createElement('li');
+        item.className = 'detail-album-item';
+        const text = document.createElement('div');
+        text.textContent = album.title;
+        const meta = document.createElement('div');
+        meta.className = 'search-meta';
+        meta.textContent = album.songCount ? album.songCount + ' 首' : '';
+        text.append(meta);
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'action';
+        open.textContent = '打开专辑';
+        open.addEventListener('click', () => openAlbumDetail(album.id));
+        item.append(text, open);
+        albums.append(item);
+      }
+      fragment.append(albums);
+    }
+    if (detail.songs?.length) {
+      const heading = document.createElement('h3');
+      heading.textContent = '热门歌曲';
+      heading.style.fontSize = '15px';
+      fragment.append(heading);
+      const songs = document.createElement('ul');
+      songs.className = 'detail-song-list';
+      for (const [index, song] of detail.songs.entries()) {
+        const item = document.createElement('li');
+        item.className = 'detail-song-item';
+        const text = document.createElement('div');
+        text.textContent = (index + 1) + '. ' + song.title;
+        const meta = document.createElement('div');
+        meta.className = 'search-meta';
+        appendSearchMetaLinks(meta, song);
+        text.append(meta);
+        const play = document.createElement('button');
+        play.type = 'button';
+        play.className = 'action';
+        play.textContent = '本地播放';
+        play.addEventListener('click', () => playLibraryInBrowser(song, false));
+        item.append(text, play);
+        songs.append(item);
+      }
+      fragment.append(songs);
+    }
+    detailBody.replaceChildren(fragment);
+    detailActions.hidden = true;
+    showDetailStatus();
+  } catch (error) {
+    detailContext = null;
+    showDetailStatus(searchFailure(error, '无法读取歌手。'), true);
+  }
+}
+
+detailPlayHost.addEventListener('click', () => {
+  if (!detailContext || detailContext.kind !== 'album') return;
+  if (!hostPlayerAvailable()) {
+    showDetailStatus(HOST_UNAVAILABLE_MESSAGE, true);
+    return;
+  }
+  void operation('正在准备专辑到宿主机…', async () => {
+    const plan = await host.apiPost('/netease/albums/host-queue', { id: detailContext.id });
+    closeWebPlayer();
+    await playHostPlan(plan);
+    showDetailStatus('已在宿主机开始播放整张专辑。');
+    alertStatus('已在宿主机开始播放《' + (detailContext.title || '专辑') + '》。');
+  }, error => {
+    const message = String(error?.message || '').includes('host_unavailable')
+      ? HOST_UNAVAILABLE_MESSAGE
+      : searchFailure(error, '专辑本地播放失败，请稍后重试。');
+    showDetailStatus(message, true);
+    return message;
+  });
+});
+
+detailPlaySpeaker.addEventListener('click', () => {
+  if (!detailContext || detailContext.kind !== 'album') return;
+  void operation('正在投放专辑到音箱…', async () => {
+    const result = await host.apiPost('/netease/albums/play', { id: detailContext.id });
+    if (!result.accepted) throw new Error(result.error);
+    closeWebPlayer();
+    const current = result.currentSong;
+    const message = current?.title
+      ? (result.speaker || '音箱') + '正在播放《' + current.title + '》。'
+      : '已将专辑发送到音箱。';
+    showDetailStatus(message);
+    alertStatus(message);
+  }, error => {
+    const message = searchFailure(error, '专辑音箱播放失败，请稍后重试。');
+    showDetailStatus(message, true);
+    return message;
+  });
 });
 
 function drawQr(matrix) {

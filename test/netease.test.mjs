@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { audioUrls, accountPlaylists, personalRadio, playlistTracks, readSessionCookies, searchArtistPortrait, searchSongs, verifiedAudio } from '../src/netease.mjs';
+import { albumDetail, artistDetail, audioUrls, accountPlaylists, personalRadio, playlistTracks, readSessionCookies, searchAlbums, searchArtistPortrait, searchArtists, searchSongs, searchSongsPage, SEARCH_PAGE_SIZE, SEARCH_TYPE_ALBUM, SEARCH_TYPE_ARTIST, SEARCH_TYPE_SONG, verifiedAudio } from '../src/netease.mjs';
+import { chooseHostQueuePlan, hostPlayerAvailable } from '../src/host-queue.mjs';
+import { filterPlaylistsForSync, normalizeSelectedIds, ownPlaylistDescription, ownPlaylistName } from '../src/sync-selection.mjs';
 import { voiceSongMatches } from '../src/voice-search.mjs';
 import { applePortraitUrl, searchApplePortrait } from '../src/apple-portrait.mjs';
 import { artistCreditKey, primaryCredit, recordingMatches, recordingSamples } from '../src/artist-identity.mjs';
@@ -32,14 +34,125 @@ test('search uses the logged-in session and normalizes song metadata', async t =
     assert.equal(url, 'https://interfacepc.music.163.com/eapi/cloudsearch/pc');
     assert.match(options.headers.Cookie, /(?:^|; )MUSIC_U=authorized(?:; |$)/);
     return Response.json({ code: 200, result: { songs: [
-      { id: 12, name: '南风', ar: [{ name: '陈升' }], al: { name: '夏' }, dt: 367000, fee: 1 },
+      { id: 12, name: '南风', ar: [{ id: 3683, name: '陈升' }], al: { id: 99, name: '夏' }, dt: 367000, fee: 1 },
       { id: 0, name: '无效歌曲' },
     ] } });
   });
   const songs = await searchSongs('南风 陈升', { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } });
   assert.deepEqual(songs, [
-    { id: 12, title: '南风', artist: '陈升', album: '夏', duration: 367, cover: '', vip: true },
+    {
+      id: 12, title: '南风', artist: '陈升', artists: [{ id: 3683, name: '陈升' }],
+      album: '夏', albumId: 99, duration: 367, cover: '', vip: true,
+    },
   ]);
+});
+
+test('search page returns total and offset for pagination', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    code: 200,
+    result: {
+      songCount: 87,
+      songs: [
+        { id: 12, name: '南风', ar: [{ id: 3683, name: '陈升' }], al: { id: 99, name: '夏' }, dt: 367000, fee: 1 },
+      ],
+    },
+  }));
+  const page = await searchSongsPage('南风', { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } }, 30);
+  assert.equal(SEARCH_PAGE_SIZE, 30);
+  assert.equal(page.offset, 30);
+  assert.equal(page.limit, 30);
+  assert.equal(page.total, 87);
+  assert.equal(page.songs.length, 1);
+  assert.equal(page.songs[0].id, 12);
+});
+
+test('cloudsearch accepts verified album and artist types and keeps ids', async t => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://interfacepc.music.163.com/eapi/cloudsearch/pc');
+    const body = String(options.body || '');
+    seen.push(body);
+    if (seen.length === 1) {
+      return Response.json({ code: 200, result: { albums: [
+        { id: 389241674, name: '橙衣女郎', artist: { id: 3683, name: '陈升' }, size: 10, picUrl: 'https://p1.music.126.net/a.jpg' },
+      ] } });
+    }
+    return Response.json({ code: 200, result: { artists: [
+      { id: 3683, name: '陈升', picUrl: 'https://p1.music.126.net/b.jpg', albumSize: 40, musicSize: 200 },
+    ] } });
+  });
+  const albums = await searchAlbums('陈升', { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } });
+  const artists = await searchArtists('陈升', { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } });
+  assert.equal(SEARCH_TYPE_SONG, 1);
+  assert.equal(SEARCH_TYPE_ALBUM, 10);
+  assert.equal(SEARCH_TYPE_ARTIST, 100);
+  assert.equal(albums[0].id, 389241674);
+  assert.equal(albums[0].artistId, 3683);
+  assert.equal(artists[0].id, 3683);
+  assert.equal(artists[0].name, '陈升');
+});
+
+test('album and artist detail endpoints return ordered tracks with ids', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).endsWith('/eapi/v1/album/100')) {
+      return Response.json({
+        code: 200,
+        album: { id: 100, name: '夏', artist: { id: 3683, name: '陈升' }, picUrl: 'https://p1.music.126.net/a.jpg' },
+        songs: [
+          { id: 1, name: '南风', ar: [{ id: 3683, name: '陈升' }], al: { id: 100, name: '夏' }, dt: 1000 },
+          { id: 2, name: '把悲伤留给自己', ar: [{ id: 3683, name: '陈升' }], al: { id: 100, name: '夏' }, dt: 2000 },
+        ],
+      });
+    }
+    if (String(url).endsWith('/eapi/v1/artist/3683')) {
+      return Response.json({
+        code: 200,
+        artist: { id: 3683, name: '陈升', picUrl: 'https://p1.music.126.net/b.jpg' },
+        hotSongs: [{ id: 1, name: '南风', ar: [{ id: 3683, name: '陈升' }], al: { id: 100, name: '夏' }, dt: 1000 }],
+      });
+    }
+    if (String(url).endsWith('/eapi/artist/albums/3683')) {
+      return Response.json({
+        code: 200,
+        artist: { id: 3683, name: '陈升' },
+        hotAlbums: [{ id: 100, name: '夏', artist: { id: 3683, name: '陈升' }, size: 2 }],
+      });
+    }
+    throw new Error('unexpected ' + url);
+  });
+  const album = await albumDetail(100, { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } });
+  assert.equal(album.title, '夏');
+  assert.deepEqual(album.songs.map(song => song.id), [1, 2]);
+  assert.equal(album.songs[0].albumId, 100);
+  assert.equal(album.songs[0].artists[0].id, 3683);
+  const artist = await artistDetail(3683, { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } });
+  assert.equal(artist.name, '陈升');
+  assert.equal(artist.albums[0].id, 100);
+  assert.equal(artist.songs[0].id, 1);
+});
+
+test('sync selection defaults to none and never deletes deselected playlists', () => {
+  assert.deepEqual(normalizeSelectedIds(undefined), []);
+  assert.deepEqual(normalizeSelectedIds({ selectedIds: [3, 3, '2', 0, -1, 2] }), [3, 2]);
+  const playlists = [{ id: 1, name: 'A' }, { id: 2, name: 'B' }, { id: 3, name: 'C' }];
+  assert.deepEqual(filterPlaylistsForSync(playlists, []), []);
+  assert.deepEqual(filterPlaylistsForSync(playlists, [2, 9]).map(list => list.id), [2]);
+  assert.equal(ownPlaylistDescription(42), '网易云音乐歌单 ID 42');
+  assert.equal(ownPlaylistName('喜欢'), '网易云 · 喜欢');
+});
+
+test('host queue prefers playlist id when available and keeps song order', () => {
+  assert.deepEqual(chooseHostQueuePlan({ playlistId: 8, songIds: [5, 4, 9] }), {
+    mode: 'playlist', playlistId: 8, songIds: [5, 4, 9],
+  });
+  assert.deepEqual(chooseHostQueuePlan({ songIds: [5, 4, 9] }), {
+    mode: 'queue', playlistId: undefined, songIds: [5, 4, 9],
+  });
+  assert.equal(hostPlayerAvailable({ host: { isAvailable: () => false }, player: { setQueue() {} } }), false);
+  assert.equal(hostPlayerAvailable({
+    host: { isAvailable: () => true },
+    player: { setQueue() {} },
+  }), true);
 });
 
 const publicSession = { deviceId: 'test', cookies: {} };

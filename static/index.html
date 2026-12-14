@@ -35,12 +35,50 @@
         <button type="button" class="action search-toggle" id="search-toggle" aria-controls="search-popover" aria-expanded="false" hidden>展开结果</button>
       </div>
       <form id="cloud-search" class="search-form">
-        <input type="search" id="search-keyword" placeholder="输入歌名或歌手" aria-label="歌名或歌手" maxlength="100" required>
+        <div class="search-types" role="tablist" aria-label="搜索类型">
+          <button type="button" class="source search-type" role="tab" id="search-type-song" aria-selected="true" data-search-type="song">单曲</button>
+          <button type="button" class="source search-type" role="tab" id="search-type-album" aria-selected="false" tabindex="-1" data-search-type="album">专辑</button>
+          <button type="button" class="source search-type" role="tab" id="search-type-artist" aria-selected="false" tabindex="-1" data-search-type="artist">歌手</button>
+        </div>
+        <input type="search" id="search-keyword" placeholder="输入歌名、专辑或歌手" aria-label="搜索关键词" maxlength="100" required>
         <button type="submit" class="action play section-action" id="search-button" disabled>搜索</button>
       </form>
       <div id="search-popover" class="search-popover" hidden>
         <p id="search-feedback" role="status" hidden></p>
         <ul id="search-results" class="search-results" aria-label="搜索结果" hidden></ul>
+        <button type="button" class="action" id="search-more" hidden>加载更多</button>
+      </div>
+    </section>
+
+    <section class="sync-selection" id="sync-selection" aria-labelledby="sync-heading" hidden>
+      <div class="sync-heading-row">
+        <h2 id="sync-heading">同步到 Songloft</h2>
+        <div class="sync-heading-actions actions">
+          <button type="button" class="action play section-action" id="sync-save" disabled>保存并同步</button>
+        </div>
+      </div>
+      <div class="sync-toolbar">
+        <input type="search" id="sync-filter" placeholder="筛选歌单" aria-label="筛选歌单" maxlength="80" disabled>
+        <div class="sync-tools" role="group" aria-label="筛选操作">
+          <label class="sync-selected-only">
+            <input type="checkbox" id="sync-selected-only">
+            只看已选
+          </label>
+          <button type="button" class="sync-link" id="sync-select-visible" disabled>全选当前</button>
+          <button type="button" class="sync-link" id="sync-clear" disabled>清空已选</button>
+        </div>
+      </div>
+      <p class="list-info sync-status" id="sync-status" role="status" hidden></p>
+      <p class="list-info sync-note" id="sync-note" hidden>取消勾选不会删除 Songloft 里已有的歌单。</p>
+      <div class="sync-columns" id="sync-playlist-list">
+        <section class="sync-column" aria-labelledby="sync-own-heading">
+          <h3 id="sync-own-heading">自建</h3>
+          <ul class="sync-playlist-list" id="sync-own-list" aria-label="自建歌单"></ul>
+        </section>
+        <section class="sync-column" aria-labelledby="sync-fav-heading">
+          <h3 id="sync-fav-heading">收藏</h3>
+          <ul class="sync-playlist-list" id="sync-fav-list" aria-label="收藏歌单"></ul>
+        </section>
       </div>
     </section>
 
@@ -53,7 +91,10 @@
           <button type="button" class="source" role="tab" id="tab-favorites" aria-controls="own-songs" aria-selected="false" tabindex="-1" data-source="favorites">收藏的歌单</button>
           <button type="button" class="source" role="tab" id="tab-radio" aria-controls="radio-panel" aria-selected="false" tabindex="-1" data-source="radio">私人漫游</button>
         </div>
-        <button type="button" class="action play section-action" id="play-list" disabled><span class="play-mark" aria-hidden="true"></span>在音箱播放</button>
+        <div class="library-actions">
+          <button type="button" class="action section-action" id="play-host-list" disabled>本地播放整单</button>
+          <button type="button" class="action play section-action" id="play-list" disabled><span class="play-mark" aria-hidden="true"></span>在音箱播放</button>
+        </div>
       </div>
       <p id="feedback" role="status" hidden></p>
 
@@ -102,6 +143,23 @@
     <canvas id="login-code" role="img" aria-label="网易云登录二维码" hidden></canvas>
     <p id="login-status" role="status">正在生成二维码…</p>
     <button type="button" class="action" id="new-code" hidden>重新生成二维码</button>
+  </dialog>
+
+  <dialog id="detail-dialog" aria-labelledby="detail-heading">
+    <header class="dialog-heading">
+      <div>
+        <p class="edition" id="detail-kind">详情</p>
+        <h2 id="detail-heading">详情</h2>
+        <p id="detail-meta" class="list-info"></p>
+      </div>
+      <form method="dialog"><button type="submit" class="action dismiss" aria-label="关闭详情">×</button></form>
+    </header>
+    <div class="detail-actions actions" id="detail-actions" hidden>
+      <button type="button" class="action section-action" id="detail-play-host">本地播放整单</button>
+      <button type="button" class="action play section-action" id="detail-play-speaker">在音箱播放</button>
+    </div>
+    <p id="detail-status" class="list-info" role="status" hidden></p>
+    <div id="detail-body"></div>
   </dialog>
 </body>
 </html>

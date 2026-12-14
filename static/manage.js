@@ -48,6 +48,7 @@ const searchResults = get('search-results');
 const syncSection = get('sync-selection');
 const syncNote = get('sync-note');
 const syncStatus = get('sync-status');
+const syncSummaryMeta = get('sync-summary-meta');
 const syncOwnList = get('sync-own-list');
 const syncFavList = get('sync-fav-list');
 const syncSave = get('sync-save');
@@ -755,6 +756,9 @@ function renderSyncSelection() {
   fillSyncColumn(syncFavList, favorites);
   const total = availablePlaylists.length;
   const shown = own.length + favorites.length;
+  if (syncSummaryMeta) {
+    syncSummaryMeta.textContent = syncDraft.size ? '已选 ' + syncDraft.size : '';
+  }
   if (!total) {
     setSyncStatus(loadingPlaylists ? '正在读取歌单…' : '暂无歌单可同步。');
   } else {

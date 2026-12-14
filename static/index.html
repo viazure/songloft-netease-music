@@ -21,11 +21,14 @@
     <section class="connection" aria-label="账号和音箱">
       <div class="connection-details">
         <p class="connection-status"><span class="signal" id="cloud-signal" aria-hidden="true"></span><strong id="cloud-status">正在读取网易云状态</strong></p>
-        <p id="voice-status">说「小爱同学，放歌」播放每日推荐，开启一天精彩。</p>
+        <p id="voice-status">可对小爱说「放歌」播每日推荐。</p>
       </div>
       <div class="actions">
         <button type="button" class="action" id="cloud-login" disabled>扫码登录</button>
-        <button type="button" class="action section-action" id="cloud-refresh" disabled>更新网易云</button>
+        <button type="button" class="action section-action" id="cloud-refresh" disabled>
+          <span class="btn-label-long">更新网易云</span>
+          <span class="btn-label-short">更新</span>
+        </button>
       </div>
     </section>
 
@@ -50,38 +53,6 @@
       </div>
     </section>
 
-    <section class="sync-selection" id="sync-selection" aria-labelledby="sync-heading" hidden>
-      <div class="sync-heading-row">
-        <h2 id="sync-heading">同步到 Songloft</h2>
-        <div class="sync-heading-actions actions">
-          <button type="button" class="action play section-action" id="sync-save" disabled>保存并同步</button>
-        </div>
-      </div>
-      <div class="sync-toolbar">
-        <input type="search" id="sync-filter" placeholder="筛选歌单" aria-label="筛选歌单" maxlength="80" disabled>
-        <div class="sync-tools" role="group" aria-label="筛选操作">
-          <label class="sync-selected-only">
-            <input type="checkbox" id="sync-selected-only">
-            只看已选
-          </label>
-          <button type="button" class="sync-link" id="sync-select-visible" disabled>全选当前</button>
-          <button type="button" class="sync-link" id="sync-clear" disabled>清空已选</button>
-        </div>
-      </div>
-      <p class="list-info sync-status" id="sync-status" role="status" hidden></p>
-      <p class="list-info sync-note" id="sync-note" hidden>取消勾选不会删除 Songloft 里已有的歌单。</p>
-      <div class="sync-columns" id="sync-playlist-list">
-        <section class="sync-column" aria-labelledby="sync-own-heading">
-          <h3 id="sync-own-heading">自建</h3>
-          <ul class="sync-playlist-list" id="sync-own-list" aria-label="自建歌单"></ul>
-        </section>
-        <section class="sync-column" aria-labelledby="sync-fav-heading">
-          <h3 id="sync-fav-heading">收藏</h3>
-          <ul class="sync-playlist-list" id="sync-fav-list" aria-label="收藏歌单"></ul>
-        </section>
-      </div>
-    </section>
-
     <section class="library" aria-label="歌单">
       <div class="library-toolbar">
         <div class="sources" role="tablist" aria-label="推荐来源">
@@ -92,8 +63,15 @@
           <button type="button" class="source" role="tab" id="tab-radio" aria-controls="radio-panel" aria-selected="false" tabindex="-1" data-source="radio">私人漫游</button>
         </div>
         <div class="library-actions">
-          <button type="button" class="action section-action" id="play-host-list" disabled>本地播放整单</button>
-          <button type="button" class="action play section-action" id="play-list" disabled><span class="play-mark" aria-hidden="true"></span>在音箱播放</button>
+          <button type="button" class="action section-action" id="play-host-list" disabled>
+            <span class="btn-label-long">本地播放整单</span>
+            <span class="btn-label-short">本地整单</span>
+          </button>
+          <button type="button" class="action play section-action" id="play-list" disabled>
+            <span class="play-mark" aria-hidden="true"></span>
+            <span class="btn-label-long">在音箱播放</span>
+            <span class="btn-label-short">音箱播放</span>
+          </button>
         </div>
       </div>
       <p id="feedback" role="status" hidden></p>
@@ -128,6 +106,49 @@
         <div id="empty-state" class="empty"><p id="empty-message">正在加载歌单…</p><button type="button" class="action" id="retry-page" hidden>重新加载</button><a href="/#/home" target="_top" class="action login-link" id="songloft-login" hidden>打开 SongLoft</a></div>
       </div>
     </section>
+
+    <section class="sync-selection" id="sync-selection" aria-labelledby="sync-heading" hidden>
+      <details class="sync-fold" id="sync-fold">
+        <summary class="sync-summary">
+          <span class="sync-summary-copy">
+            <span class="sync-summary-title" id="sync-heading">同步到 Songloft</span>
+            <span class="sync-summary-meta" id="sync-summary-meta"></span>
+          </span>
+        </summary>
+        <div class="sync-fold-body">
+          <div class="sync-toolbar">
+            <input type="search" id="sync-filter" placeholder="筛选歌单" aria-label="筛选歌单" maxlength="80" disabled>
+            <div class="sync-tools" role="group" aria-label="筛选操作">
+              <label class="sync-selected-only">
+                <input type="checkbox" id="sync-selected-only">
+                只看已选
+              </label>
+              <button type="button" class="sync-link" id="sync-select-visible" disabled>全选当前</button>
+              <button type="button" class="sync-link" id="sync-clear" disabled>清空已选</button>
+            </div>
+          </div>
+          <div class="sync-heading-actions actions">
+            <button type="button" class="action play section-action" id="sync-save" disabled>
+              <span class="btn-label-long">保存并同步</span>
+              <span class="btn-label-short">保存同步</span>
+            </button>
+          </div>
+          <p class="list-info sync-status" id="sync-status" role="status" hidden></p>
+          <p class="list-info sync-note" id="sync-note" hidden>取消勾选不会删除 Songloft 里已有的歌单。</p>
+          <div class="sync-columns" id="sync-playlist-list">
+            <section class="sync-column" aria-labelledby="sync-own-heading">
+              <h3 id="sync-own-heading">自建</h3>
+              <ul class="sync-playlist-list" id="sync-own-list" aria-label="自建歌单"></ul>
+            </section>
+            <section class="sync-column" aria-labelledby="sync-fav-heading">
+              <h3 id="sync-fav-heading">收藏</h3>
+              <ul class="sync-playlist-list" id="sync-fav-list" aria-label="收藏歌单"></ul>
+            </section>
+          </div>
+        </div>
+      </details>
+    </section>
+
     <div class="web-player" id="web-player" aria-label="本地播放器" role="group" hidden>
       <p id="now-playing" aria-live="polite"></p>
       <audio id="web-audio" aria-label="本地播放控制" controls preload="none"></audio>

@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/songloft-org/plugin-toolchain/main/schemas/plugin.schema.json",
   "name": "网易云音乐",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "扫码接入网易云音乐，支持搜歌、歌单同步、每日推荐、私人漫游和桌面艺人头像，可配合智能音箱插件在小爱音箱点播。",
   "author": "viazure",
   "homepage": "https://github.com/viazure/songloft-netease-music",

@@ -49,6 +49,7 @@ const syncSection = get('sync-selection');
 const syncNote = get('sync-note');
 const syncStatus = get('sync-status');
 const syncSummaryMeta = get('sync-summary-meta');
+const syncModeSelect = get('sync-mode');
 const syncOwnList = get('sync-own-list');
 const syncFavList = get('sync-fav-list');
 const syncSave = get('sync-save');
@@ -97,7 +98,11 @@ let searchLastKeyword = '';
 let detailContext = null;
 const selectedPlaylists = new Map();
 const firstPlaylistCaches = new Map();
-const HOST_UNAVAILABLE_MESSAGE = '宿主播放器不可用。请在 Songloft 客户端的插件页内打开后再整单播放；当前标签页仍可使用单曲「本地播放」。';
+let browserQueue;
+let syncAccountId = 0;
+let syncMode = 'selected';
+let syncNames = {};
+let settingsLoaded = false;
 
 const isPlaylistSource = () => source === 'own' || source === 'favorites';
 let radioLoadedAt = 0;
@@ -188,9 +193,36 @@ function coverThumbnail(cover, className) {
   return art;
 }
 
+function validCatalogId(value) {
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : 0;
+}
+
+async function openThroughTrack(sourceId, kind) {
+  if (!validCatalogId(sourceId)) return;
+  if (!detailDialog.open) detailDialog.showModal();
+  detailKind.textContent = kind === 'album' ? '专辑' : '歌手';
+  detailHeading.textContent = '正在读取…';
+  detailMeta.textContent = '';
+  detailBody.replaceChildren();
+  detailActions.hidden = true;
+  showDetailStatus('正在读取详情…');
+  try {
+    const track = await host.apiGet('/netease/track?id=' + sourceId);
+    const id = kind === 'album' ? validCatalogId(track?.albumId)
+      : validCatalogId(track?.artists?.find(artist => artist.id)?.id);
+    if (!id) throw new Error('catalog_unavailable');
+    if (kind === 'album') return await openAlbumDetail(id);
+    return await openArtistDetail(id);
+  } catch (error) {
+    showDetailStatus(searchFailure(error, '无法读取详情，请稍后重试。'), true);
+  }
+}
+
 function artistLink(song) {
-  const artistId = song.artists?.find(entry => entry.id)?.id || song.artistId;
-  if (!artistId || !song.artist) {
+  const artistId = validCatalogId(song.artists?.find(entry => entry.id)?.id || song.artistId);
+  const throughTrack = !artistId && validCatalogId(song.sourceId);
+  if ((!artistId && !throughTrack) || !song.artist) {
     const text = document.createElement('div');
     text.className = 'track-artist';
     text.textContent = song.artist || '未知艺术家';
@@ -202,13 +234,17 @@ function artistLink(song) {
   button.className = 'track-artist track-link';
   button.textContent = song.artist;
   button.title = song.artist;
-  button.addEventListener('click', () => openArtistDetail(artistId));
+  button.addEventListener('click', () => artistId
+    ? openArtistDetail(artistId)
+    : void openThroughTrack(song.sourceId, 'artist'));
   return button;
 }
 
 function albumLink(song, className) {
   if (!song.album) return null;
-  if (!song.albumId) {
+  const albumId = validCatalogId(song.albumId);
+  const throughTrack = !albumId && validCatalogId(song.sourceId);
+  if (!albumId && !throughTrack) {
     const text = document.createElement(className ? 'span' : 'div');
     if (className) text.className = className;
     text.textContent = song.album;
@@ -220,7 +256,9 @@ function albumLink(song, className) {
   button.className = (className || '') + ' track-link';
   button.textContent = song.album;
   button.title = song.album;
-  button.addEventListener('click', () => openAlbumDetail(song.albumId));
+  button.addEventListener('click', () => albumId
+    ? openAlbumDetail(albumId)
+    : void openThroughTrack(song.sourceId, 'album'));
   return button;
 }
 
@@ -339,13 +377,15 @@ function updateButtons() {
   hostPlayButton.disabled = !hostListEnabled();
   hostPlayButton.hidden = source === 'radio';
   const unavailable = !data?.netease.authorized;
+  const selectionActive = syncMode === 'selected';
   searchKeyword.disabled = unavailable;
   searchButton.disabled = unavailable || searchBusy;
   if (searchMore) searchMore.disabled = unavailable || searchBusy || !searchHasMore;
+  syncModeSelect.disabled = unavailable || busy;
   syncSave.disabled = unavailable || busy || !syncDirty;
   syncFilter.disabled = unavailable || busy;
-  syncSelectVisible.disabled = unavailable || busy || !syncVisibleIds.length;
-  syncClear.disabled = unavailable || busy || !syncDraft.size;
+  syncSelectVisible.disabled = unavailable || busy || !selectionActive || !syncVisibleIds.length;
+  syncClear.disabled = unavailable || busy || !selectionActive || !syncDraft.size;
   if (syncSelectedOnly) syncSelectedOnly.disabled = unavailable || busy;
   syncSection.hidden = !data?.netease.authorized;
 }
@@ -589,6 +629,7 @@ function searchFailure(error, fallback) {
 }
 
 function closeWebPlayer() {
+  browserQueue = undefined;
   webAudio.pause();
   webPlayer.hidden = true;
 }
@@ -606,7 +647,11 @@ async function playInBrowser(song, catalogTrack = false) {
     return true;
   }
   if (!result.url) throw new Error(result.error);
-  webAudio.src = result.url;
+  return playWebTrack(song, result.url);
+}
+
+async function playWebTrack(song, url) {
+  webAudio.src = url;
   nowPlaying.textContent = [song.title, song.artist].filter(Boolean).join(' · ');
   webPlayer.hidden = false;
   try {
@@ -618,6 +663,25 @@ async function playInBrowser(song, catalogTrack = false) {
   }
 }
 
+async function playLocalQueue(songs) {
+  if (!songs?.length) throw new Error('empty_queue');
+  closeWebPlayer();
+  browserQueue = { songs, index: -1 };
+  return nextWebTrack();
+}
+
+async function nextWebTrack() {
+  const queue = browserQueue;
+  if (!queue) return false;
+  const song = queue.songs[++queue.index];
+  if (!song) {
+    browserQueue = undefined;
+    nowPlaying.textContent = '歌单已播放完毕。';
+    return false;
+  }
+  return playWebTrack(song, songloftResource('/api/v1/songs/' + song.id + '/play'));
+}
+
 function playLibraryInBrowser(song, catalogTrack) {
   void operation('正在准备《' + song.title + '》…', async () => {
     const started = await playInBrowser(song, catalogTrack);
@@ -627,7 +691,15 @@ function playLibraryInBrowser(song, catalogTrack) {
 
 get('close-web-player').addEventListener('click', closeWebPlayer);
 webAudio.addEventListener('error', () => {
-  if (!webPlayer.hidden) nowPlaying.textContent = '网页音频加载失败，请重新点播。';
+  if (webPlayer.hidden) return;
+  if (browserQueue) {
+    void nextWebTrack().catch(() => { nowPlaying.textContent = '网页音频加载失败，已跳过。'; });
+    return;
+  }
+  nowPlaying.textContent = '网页音频加载失败，请重新点播。';
+});
+webAudio.addEventListener('ended', () => {
+  void nextWebTrack().catch(() => { nowPlaying.textContent = '无法继续播放歌单。'; });
 });
 
 let playRequestRunning = false;
@@ -706,6 +778,7 @@ function buildSyncPlaylistItem(list) {
   checkbox.value = String(list.id);
   checkbox.checked = syncDraft.has(list.id);
   checkbox.id = 'sync-list-' + list.id;
+  checkbox.disabled = syncMode !== 'selected';
   checkbox.addEventListener('change', () => {
     if (checkbox.checked) syncDraft.add(list.id);
     else syncDraft.delete(list.id);
@@ -725,7 +798,23 @@ function buildSyncPlaylistItem(list) {
   text.className = 'sync-copy';
   text.append(name, meta);
   label.append(coverThumbnail(list.cover, 'sync-cover'), text);
-  item.append(checkbox, label);
+  const nameInput = document.createElement('input');
+  nameInput.type = 'text';
+  nameInput.className = 'sync-name-input';
+  nameInput.value = syncNames[list.id] || '';
+  nameInput.placeholder = '自定义名称';
+  nameInput.maxLength = 100;
+  nameInput.disabled = syncMode === 'off' || (syncMode === 'selected' && !checkbox.checked);
+  nameInput.setAttribute('aria-label', '自定义「' + list.name + '」同步到 Songloft 的名称');
+  nameInput.title = '同步到 Songloft 时使用的歌单名称';
+  nameInput.addEventListener('input', () => {
+    const value = nameInput.value.trim();
+    if (value) syncNames[list.id] = value;
+    else delete syncNames[list.id];
+    syncDirty = true;
+    updateButtons();
+  });
+  item.append(checkbox, label, nameInput);
   return item;
 }
 
@@ -748,6 +837,7 @@ function renderSyncSelection() {
     return;
   }
   syncSection.hidden = false;
+  syncModeSelect.value = syncMode;
   if (syncSelectedOnly) syncSelectedOnly.checked = syncSelectedOnlyMode;
   const own = filteredSyncPlaylists('own');
   const favorites = filteredSyncPlaylists('favorites');
@@ -757,14 +847,37 @@ function renderSyncSelection() {
   const total = availablePlaylists.length;
   const shown = own.length + favorites.length;
   if (syncSummaryMeta) {
-    syncSummaryMeta.textContent = syncDraft.size ? '已选 ' + syncDraft.size : '';
+    syncSummaryMeta.textContent = syncMode === 'off' ? '已暂停'
+      : syncMode === 'all' ? '全部歌单'
+      : syncDraft.size ? '已选 ' + syncDraft.size : '';
   }
-  if (!total) {
+  if (syncMode === 'off') {
+    setSyncStatus('同步已暂停，勾选与名称会保留但不再更新。');
+  } else if (syncMode === 'all') {
+    setSyncStatus(total ? '将同步全部 ' + total + ' 个歌单。' : '暂无歌单可同步。');
+  } else if (!total) {
     setSyncStatus(loadingPlaylists ? '正在读取歌单…' : '暂无歌单可同步。');
   } else {
     setSyncStatus('已选 ' + syncDraft.size + ' · 显示 ' + shown + '/' + total);
   }
   updateButtons();
+}
+
+async function loadSyncSettings() {
+  if (!data?.netease.authorized) return;
+  try {
+    const result = await host.apiGet('/netease/playlists/sync-settings');
+    if (!result?.settings?.mode) return;
+    syncAccountId = Number(result.accountId) || 0;
+    syncMode = result.settings.mode;
+    syncDraft = new Set(result.settings.ids || []);
+    syncNames = { ...(result.settings.names || {}) };
+    syncDirty = false;
+    settingsLoaded = true;
+  } catch {
+    // Keep defaults until the backend is reachable.
+  }
+  renderSyncSelection();
 }
 
 if (syncSelectedOnly) {
@@ -773,6 +886,12 @@ if (syncSelectedOnly) {
     renderSyncSelection();
   });
 }
+
+syncModeSelect.addEventListener('change', () => {
+  syncMode = syncModeSelect.value;
+  syncDirty = true;
+  renderSyncSelection();
+});
 
 syncFilter.addEventListener('input', () => {
   syncFilterText = syncFilter.value;
@@ -792,20 +911,33 @@ syncClear.addEventListener('click', () => {
 });
 
 syncSave.addEventListener('click', () => {
-  void operation('正在同步勾选的歌单…', async () => {
-    const selectedIds = [...syncDraft].map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
-    const result = await host.apiPost('/netease/playlists/sync-selection', { selectedIds });
-    syncDraft = new Set((result.selectedIds || selectedIds).map(Number));
+  void operation('正在保存并同步…', async () => {
+    const ids = [...syncDraft].map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
+    const names = Object.fromEntries(Object.entries(syncNames)
+      .filter(([, name]) => typeof name === 'string' && name.trim()));
+    const result = await host.apiPost('/netease/playlists/sync-settings', {
+      accountId: syncAccountId,
+      settings: { mode: syncMode, ids, names },
+    });
+    if (result?.settings) {
+      syncMode = result.settings.mode;
+      syncDraft = new Set(result.settings.ids || []);
+      syncNames = { ...(result.settings.names || {}) };
+    }
     syncDirty = false;
-    if (data) data.syncSelection = { ...(data.syncSelection || {}), selectedIds: [...syncDraft] };
-    const sync = result.playlistSync || {};
+    const sync = result?.playlistSync || {};
     renderSyncSelection();
-    if (!selectedIds.length) {
+    if (syncMode === 'off') {
+      setSyncStatus('已暂停歌单同步。');
+      alertStatus('已暂停歌单同步。');
+      return;
+    }
+    if (syncMode === 'selected' && !ids.length) {
       setSyncStatus('已保存。当前不会同步任何歌单。');
       alertStatus('已保存。当前不会同步任何歌单。');
       return;
     }
-    if (sync.error && sync.error !== 'nothing_selected') {
+    if (sync.error && sync.error !== 'nothing_selected' && sync.error !== 'sync_paused') {
       setSyncStatus('同步失败：' + sync.error, true);
       alertStatus('同步失败：' + sync.error, 'error');
       return;
@@ -818,7 +950,9 @@ syncSave.addEventListener('click', () => {
       alertStatus(message, 'error');
       return;
     }
-    const message = '已同步 ' + (sync.synced || selectedIds.length) + ' 个歌单到 Songloft。';
+    const message = syncMode === 'all'
+      ? '已同步全部 ' + (sync.synced || sync.total || 0) + ' 个歌单到 Songloft。'
+      : '已同步 ' + (sync.synced || ids.length) + ' 个歌单到 Songloft。';
     setSyncStatus(message);
     alertStatus(message);
   }, error => {
@@ -832,10 +966,10 @@ async function load() {
   const result = await host.apiGet('/manage');
   if (!result?.netease || !result?.nas) throw new Error('manage_unavailable');
   data = result;
-  syncDraft = new Set(result.syncSelection?.selectedIds || []);
   syncDirty = false;
   render();
   void loadPlaylists();
+  if (result.netease.authorized) void loadSyncSettings();
   if (source === 'radio') void loadRadioTracks();
 }
 
@@ -1050,6 +1184,11 @@ async function refreshCloud(fromScan = false) {
       selectedPlaylists.clear();
       firstPlaylistCaches.clear();
       displayedPlaylistId = 0;
+      syncAccountId = 0;
+      syncMode = 'selected';
+      syncDraft = new Set();
+      syncNames = {};
+      syncDirty = false;
       radioLoadedAt = 0;
       loadingRadio = false;
       radioRows.replaceChildren();
@@ -1133,22 +1272,22 @@ function playRecommended(selected, songId) {
 }
 async function playCurrentListOnHost() {
   if (!hostListEnabled()) return;
-  if (!hostPlayerAvailable()) {
-    alertStatus(HOST_UNAVAILABLE_MESSAGE, 'error');
-    return;
-  }
-  await operation('正在准备整单到宿主机…', async () => {
+  await operation('正在准备整单到本地…', async () => {
     const plan = isPlaylistSource()
       ? await host.apiPost('/netease/playlists/host-queue', { id: Number(playlistsSelect.value) })
       : await host.apiPost('/manage/host-queue', { source });
     if (!plan?.songIds?.length && plan?.mode !== 'playlist') throw new Error(plan?.error || 'empty_queue');
-    closeWebPlayer();
-    await playHostPlan(plan);
-    alertStatus('已在宿主机开始播放整单。');
-  }, error => {
-    if (String(error?.message || '').includes('host_unavailable')) return HOST_UNAVAILABLE_MESSAGE;
-    return searchFailure(error, '整单本地播放失败，请稍后重试。');
-  });
+    if (hostPlayerAvailable()) {
+      closeWebPlayer();
+      await playHostPlan(plan);
+      alertStatus('已在本地播放器开始播放整单。');
+      return;
+    }
+    // Host player unavailable (e.g. phone browser): fall back to sequential
+    // in-tab playback using the queue metadata returned by the backend.
+    const started = await playLocalQueue(plan.songs);
+    alertStatus(started ? '开始在网页上连播整单。' : '点击本地播放器上的播放按钮继续。');
+  }, error => searchFailure(error, '整单本地播放失败，请稍后重试。'));
 }
 
 hostPlayButton.addEventListener('click', () => { void playCurrentListOnHost(); });
@@ -1160,7 +1299,7 @@ playButton.addEventListener('click', () => {
 
 async function openAlbumDetail(id) {
   if (!id) return;
-  detailDialog.showModal();
+  if (!detailDialog.open) detailDialog.showModal();
   detailKind.textContent = '专辑';
   detailHeading.textContent = '正在读取专辑…';
   detailMeta.textContent = '';
@@ -1203,7 +1342,7 @@ async function openAlbumDetail(id) {
 
 async function openArtistDetail(id) {
   if (!id) return;
-  detailDialog.showModal();
+  if (!detailDialog.open) detailDialog.showModal();
   detailKind.textContent = '歌手';
   detailHeading.textContent = '正在读取歌手…';
   detailMeta.textContent = '';
@@ -1282,20 +1421,22 @@ async function openArtistDetail(id) {
 
 detailPlayHost.addEventListener('click', () => {
   if (!detailContext || detailContext.kind !== 'album') return;
-  if (!hostPlayerAvailable()) {
-    showDetailStatus(HOST_UNAVAILABLE_MESSAGE, true);
-    return;
-  }
-  void operation('正在准备专辑到宿主机…', async () => {
+  void operation('正在准备专辑到本地…', async () => {
     const plan = await host.apiPost('/netease/albums/host-queue', { id: detailContext.id });
-    closeWebPlayer();
-    await playHostPlan(plan);
-    showDetailStatus('已在宿主机开始播放整张专辑。');
-    alertStatus('已在宿主机开始播放《' + (detailContext.title || '专辑') + '》。');
+    if (hostPlayerAvailable()) {
+      closeWebPlayer();
+      await playHostPlan(plan);
+      showDetailStatus('已在本地播放器开始播放整张专辑。');
+      alertStatus('已在本地播放器开始播放《' + (detailContext.title || '专辑') + '》。');
+      return;
+    }
+    const started = await playLocalQueue(plan.songs);
+    detailDialog.close();
+    alertStatus(started
+      ? '开始在网页上连播《' + (detailContext.title || '专辑') + '》。'
+      : '点击本地播放器上的播放按钮继续。');
   }, error => {
-    const message = String(error?.message || '').includes('host_unavailable')
-      ? HOST_UNAVAILABLE_MESSAGE
-      : searchFailure(error, '专辑本地播放失败，请稍后重试。');
+    const message = searchFailure(error, '专辑本地播放失败，请稍后重试。');
     showDetailStatus(message, true);
     return message;
   });

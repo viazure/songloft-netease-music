@@ -117,6 +117,12 @@
         </summary>
         <div class="sync-fold-body">
           <div class="sync-toolbar">
+            <label class="sync-mode-label" for="sync-mode">同步范围</label>
+            <select id="sync-mode" aria-label="同步范围" disabled>
+              <option value="selected">仅勾选的歌单</option>
+              <option value="all">全部歌单</option>
+              <option value="off">暂停同步</option>
+            </select>
             <input type="search" id="sync-filter" placeholder="筛选歌单" aria-label="筛选歌单" maxlength="80" disabled>
             <div class="sync-tools" role="group" aria-label="筛选操作">
               <label class="sync-selected-only">

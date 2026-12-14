@@ -1,6 +1,6 @@
 import { audioUrls, beginLogin, checkLogin, createDeviceId, dailySongs, NeteaseError,
   accountPlaylists, albumDetail, artistDetail, personalRadio, playlistTracks, searchAlbumsPage,
-  searchArtistPortrait, searchArtistsPage, searchSongs, searchSongsPage } from './netease.mjs';
+  searchArtistPortrait, searchArtistsPage, searchSongs, searchSongsPage, trackDetails } from './netease.mjs';
 import { artistCreditKey, hasArtistCredit } from './artist-identity.mjs';
 import { recommendationDay } from './selection.mjs';
 import { voiceSongMatches } from './voice-search.mjs';
@@ -32,6 +32,7 @@ let selectedAt = 0;
 let generation = 0;
 let issue = '';
 let ownLists: { at: number; data: Awaited<ReturnType<typeof accountPlaylists>> } | undefined;
+let ownListsRequest: { session: Session; task: Promise<Awaited<ReturnType<typeof accountPlaylists>>> } | undefined;
 type OwnTracks = Awaited<ReturnType<typeof playlistTracks>>;
 const firstPlaylists = new Map<string, { id: number; count: number; at: number; tracks: Promise<OwnTracks> }>();
 type RadioSong = Awaited<ReturnType<typeof personalRadio>>[number];
@@ -102,6 +103,7 @@ export async function pollCloudLogin() {
       streamCache.clear();
       streamRequests.clear();
       ownLists = undefined;
+      ownListsRequest = undefined;
       firstPlaylists.clear();
       radioQueue = [];
       radioRecent = [];
@@ -150,7 +152,7 @@ async function updateCloud(replaceSongs: ReplaceSongs, active: Session, epoch: n
   const created = await songloft.songs.create(filtered.map(song => ({
     title: song.title, artist: song.artist, album: song.album,
     coverUrl: song.cover, duration: song.duration,
-    sourceData: JSON.stringify({ id: song.id }),
+    sourceData: JSON.stringify({ id: song.id, albumId: song.albumId, artists: song.artists }),
     dedupKey: songKey(song.id),
   })), { probeMetadata: false });
   const songIds = new Map(created.map(song => [song.dedup_key, song.id]));
@@ -327,13 +329,31 @@ export async function artistPortraits(names: string[]) {
   return portraits.filter(portrait => portrait !== null);
 }
 
-export async function listCloudPlaylists(force = false) {
+export async function cloudPlaylistLibrary(force = false) {
   const active = requireSession();
   if (!force && ownLists && Date.now() - ownLists.at < RECHECK) return ownLists.data;
-  const data = await accountPlaylists(active);
-  if (session !== active) throw new NeteaseError('login_required');
-  ownLists = { at: Date.now(), data };
-  return data;
+  if (ownListsRequest?.session === active) return ownListsRequest.task;
+  const task = (async () => {
+    const data = await accountPlaylists(active);
+    if (session !== active || !active.cookies.MUSIC_U) throw new NeteaseError('login_required');
+    ownLists = { at: Date.now(), data };
+    return data;
+  })().finally(() => {
+    if (ownListsRequest?.task === task) ownListsRequest = undefined;
+  });
+  ownListsRequest = { session: active, task };
+  return task;
+}
+
+export async function listCloudPlaylists(force = false) {
+  return (await cloudPlaylistLibrary(force)).playlists;
+}
+
+export async function loadCloudTrack(id: number) {
+  const active = requireSession();
+  const track = await trackDetails(id, active);
+  if (session !== active || !active.cookies.MUSIC_U) throw new NeteaseError('login_required');
+  return track;
 }
 
 export async function loadCloudPlaylist(id: number, cacheFirst = false) {

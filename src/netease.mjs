@@ -439,9 +439,16 @@ export async function accountPlaylists(session) {
         cover: musicUrl(list.coverImgUrl), kind: owned ? 'own' : 'favorites',
       });
     }
-    if (!page.more || !page.playlist.length || seen.size === total) return [...lists.values()];
+    if (!page.more || !page.playlist.length || seen.size === total) return { accountId: uid, playlists: [...lists.values()] };
     offset += page.playlist.length;
   }
+}
+
+export async function trackDetails(id, session) {
+  const { songs } = await post('/api/v3/song/detail', { c: JSON.stringify([{ id }]) }, session);
+  const song = Array.isArray(songs) && trackList(songs, songs.length).find(track => track.id === id);
+  if (!song) throw new NeteaseError('track_unavailable');
+  return song;
 }
 
 export async function playlistTracks(id, session) {

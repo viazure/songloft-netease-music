@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { albumDetail, artistDetail, audioUrls, accountPlaylists, personalRadio, playlistTracks, readSessionCookies, searchAlbums, searchArtistPortrait, searchArtists, searchSongs, searchSongsPage, SEARCH_PAGE_SIZE, SEARCH_TYPE_ALBUM, SEARCH_TYPE_ARTIST, SEARCH_TYPE_SONG, verifiedAudio } from '../src/netease.mjs';
+import { albumDetail, artistDetail, audioUrls, accountPlaylists, personalRadio, playlistTracks, readSessionCookies, searchAlbums, searchArtistPortrait, searchArtists, searchSongs, searchSongsPage, SEARCH_PAGE_SIZE, SEARCH_TYPE_ALBUM, SEARCH_TYPE_ARTIST, SEARCH_TYPE_SONG, trackDetails, verifiedAudio } from '../src/netease.mjs';
+import { playlistPreferences, shouldSyncPlaylist } from '../src/playlist-preferences.mjs';
 import { chooseHostQueuePlan, hostPlayerAvailable } from '../src/host-queue.mjs';
 import { filterPlaylistsForSync, normalizeSelectedIds, ownPlaylistDescription, ownPlaylistName } from '../src/sync-selection.mjs';
 import { voiceSongMatches } from '../src/voice-search.mjs';
@@ -469,10 +470,38 @@ test('account playlists distinguish created lists from subscriptions and preserv
     throw new Error(url);
   });
   const session = { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } };
-  assert.deepEqual((await accountPlaylists(session)).map(list => [list.id, list.kind]), [[15, 'own'], [16, 'favorites'], [17, 'favorites']]);
+  const library = await accountPlaylists(session);
+  assert.equal(library.accountId, 42);
+  assert.deepEqual(library.playlists.map(list => [list.id, list.kind]), [[15, 'own'], [16, 'favorites'], [17, 'favorites']]);
   assert.deepEqual((await playlistTracks(15, session)).map(song => song.id), [2, 1]);
+  const track = await trackDetails(2, session);
+  assert.equal(track.id, 2);
+  assert.equal(track.title, '第一首');
   const tracks = await personalRadio(session);
   assert.deepEqual(tracks.map(song => [song.title, song.artist, song.duration]), [['漫游', '音乐人', 180]]);
+});
+
+test('track details reject unavailable catalogue entries', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    code: 200, songs: [{ id: 2, name: '别的歌', ar: [{ id: 7, name: '别人' }], al: { id: 9, name: '别的专辑' }, dt: 1000 }],
+  }));
+  const session = { deviceId: 'test', cookies: { MUSIC_U: 'authorized' } };
+  await assert.rejects(trackDetails(9, session), /track_unavailable/);
+});
+
+test('playlist sync settings validate modes, ids and names', () => {
+  assert.equal(playlistPreferences(undefined), undefined);
+  assert.equal(playlistPreferences({ mode: 'bogus', ids: [], names: {} }), undefined);
+  assert.equal(playlistPreferences({ mode: 'selected', ids: [0, -3, 'x'], names: {} }), undefined);
+  assert.equal(playlistPreferences({ mode: 'selected', ids: [1], names: null }), undefined);
+  assert.equal(playlistPreferences({ mode: 'selected', ids: [1], names: { bogus: 'x' } }), undefined);
+  assert.equal(playlistPreferences({ mode: 'selected', ids: [1], names: { 1: 'x'.repeat(101) } }), undefined);
+  const preferences = playlistPreferences({ mode: 'selected', ids: [3, 3, 2], names: { 2: ' 电台 ', 3: '   ' } });
+  assert.deepEqual(preferences, { mode: 'selected', ids: [3, 2], names: { 2: '电台' } });
+  assert.equal(shouldSyncPlaylist(preferences, 2), true);
+  assert.equal(shouldSyncPlaylist(preferences, 9), false);
+  assert.equal(shouldSyncPlaylist({ mode: 'all', ids: [], names: {} }, 9), true);
+  assert.equal(shouldSyncPlaylist({ mode: 'off', ids: [9], names: {} }, 9), false);
 });
 
 test('regional redirects preserve the recording and reject ambiguous catalogue artists', async t => {

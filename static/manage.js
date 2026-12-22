@@ -1,6 +1,5 @@
 const host = window.SongloftPlugin;
 const get = id => document.getElementById(id);
-const dateHeading = get('daily-date');
 const signal = get('cloud-signal');
 const cloudText = get('cloud-status');
 const voiceText = get('voice-status');
@@ -35,7 +34,17 @@ const detailPlayHost = get('detail-play-host');
 const detailPlaySpeaker = get('detail-play-speaker');
 const detailStatus = get('detail-status');
 const detailBody = get('detail-body');
+const sources = document.querySelector('.library .sources');
+const sourcesWrap = get('sources-wrap');
 const tabs = [...document.querySelectorAll('.library [role="tab"]')];
+
+function updateSourcesFade() {
+  if (!sources || !sourcesWrap) return;
+  const scrollable = /(auto|scroll)/.test(getComputedStyle(sources).overflowX)
+    && sources.scrollWidth > sources.clientWidth + 1;
+  const atEnd = sources.scrollLeft + sources.clientWidth >= sources.scrollWidth - 1;
+  sourcesWrap.dataset.fade = String(scrollable && !atEnd);
+}
 const searchTypeTabs = [...document.querySelectorAll('.search-type')];
 const searchForm = get('cloud-search');
 const searchLibrary = get('search-library');
@@ -107,8 +116,38 @@ let settingsLoaded = false;
 const isPlaylistSource = () => source === 'own' || source === 'favorites';
 let radioLoadedAt = 0;
 let radioRequest = 0;
+let radioHostSyncing = false;
 const playlistFreshness = 4 * 60 * 1000;
 const radioFreshness = 60 * 1000;
+
+/* Lucide icons, inlined so the page works without network access. */
+const LUCIDE_PATHS = {
+  play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  cast: '<rect width="16" height="20" x="4" y="2" rx="2"/><path d="M12 6h.01"/><circle cx="12" cy="14" r="4"/><path d="M12 14h.01"/>',
+  pencil: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+};
+function lucideIcon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (const [key, value] of Object.entries({
+    class: 'icon icon-' + name, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  })) svg.setAttribute(key, value);
+  svg.innerHTML = LUCIDE_PATHS[name] || '';
+  return svg;
+}
+function setButtonLabel(button, iconName, label) {
+  const text = document.createElement('span');
+  text.className = 'action-label';
+  text.textContent = label;
+  button.replaceChildren(lucideIcon(iconName), text);
+}
+/* Song rows: icon-only buttons; the label stays available to screen readers and as a tooltip. */
+function setIconButton(button, iconName, label) {
+  button.replaceChildren(lucideIcon(iconName));
+  button.classList.add('icon-only');
+  if (!button.hasAttribute('aria-label')) button.setAttribute('aria-label', label);
+  button.title = label;
+}
 
 function hostPlayerAvailable() {
   try {
@@ -128,9 +167,120 @@ async function playHostPlan(plan) {
     return;
   }
   if (!plan.songIds?.length) throw new Error('empty_queue');
-  const options = { startIndex: 0 };
+  const options = { startIndex: Number.isSafeInteger(plan.startIndex) ? plan.startIndex : 0 };
   if (plan.playlistId) options.sourcePlaylistId = plan.playlistId;
   await host.player.setQueue(plan.songIds, options);
+}
+
+const LOCAL_RADIO_SESSION_KEY = 'netease-local-radio-window-v1';
+const LOCAL_RADIO_POLL_MS = 3000;
+const localRadioWindow = globalThis.NeteaseLocalRadioWindow;
+let localRadioSession = loadLocalRadioSession();
+let localRadioTicking = false;
+let localRadioAgain = false;
+
+function loadLocalRadioSession() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LOCAL_RADIO_SESSION_KEY) || 'null');
+    if (raw && Array.isArray(raw.ownedIds)) {
+      return { active: raw.active === true, ownedIds: raw.ownedIds.filter(id => Number.isSafeInteger(id) && id > 0) };
+    }
+  } catch {}
+  return { active: false, ownedIds: [] };
+}
+
+function saveLocalRadioSession() {
+  try { localStorage.setItem(LOCAL_RADIO_SESSION_KEY, JSON.stringify(localRadioSession)); } catch {}
+}
+
+function localRadioQueueEditable() {
+  try {
+    return hostPlayerAvailable() && typeof host.player.getState === 'function'
+      && typeof host.player.addToQueue === 'function';
+  } catch {
+    return false;
+  }
+}
+
+/** Called when this page starts local playback of private roaming. */
+function rememberLocalRadioSession(ids) {
+  const ownedIds = [...new Set((ids || []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+  if (!ownedIds.length) return;
+  localRadioSession = { active: true, ownedIds };
+  saveLocalRadioSession();
+  void tickLocalRadioWindow();
+}
+
+/**
+ * One sliding step for local private roaming. Only runs while this page is
+ * alive; the plugin backend cannot see or edit the client queue.
+ */
+async function tickLocalRadioWindow() {
+  if (!localRadioWindow || !localRadioQueueEditable()) return;
+  if (localRadioTicking) { localRadioAgain = true; return; }
+  localRadioTicking = true;
+  try {
+    let state = localRadioWindow.readHostQueueState(await host.player.getState());
+    if (!state || !state.queue.length) return;
+    const queuedIds = [...new Set(state.queue.filter(id => id > 0))];
+    const probe = await host.apiPost('/netease/radio/local-window', {
+      queuedIds, knownIds: localRadioSession.ownedIds, need: 0, apply: false,
+    });
+    const plan = localRadioWindow.planLocalRadioWindow({
+      host: state, session: localRadioSession, upcomingIds: probe?.listedIds || [],
+    });
+    if (!plan.active) {
+      if (localRadioSession.active && plan.reason === 'switched-away') {
+        localRadioSession = { active: false, ownedIds: [] };
+        saveLocalRadioSession();
+      }
+      return;
+    }
+    const owned = new Set(plan.adopt ? state.queue : localRadioSession.ownedIds);
+    for (const id of state.queue) if ((probe?.listedIds || []).includes(id)) owned.add(id);
+    localRadioSession = { active: true, ownedIds: [...owned].filter(id => id > 0) };
+
+    if (plan.removeIndexes.length && typeof host.player.removeFromQueue === 'function') {
+      // removeIndexes is descending, so earlier removals do not shift later ones.
+      for (const index of plan.removeIndexes) {
+        if (index < state.currentIndex) await host.player.removeFromQueue(index);
+      }
+    }
+    const before = new Set(state.queue);
+    const applied = await host.apiPost('/netease/radio/local-window', {
+      queuedIds,
+      knownIds: [...new Set([...localRadioSession.ownedIds, ...queuedIds])],
+      need: plan.need,
+      apply: true,
+    });
+    const add = (applied?.songIds || []).map(Number)
+      .filter(id => Number.isSafeInteger(id) && id > 0 && !before.has(id));
+    if (add.length) {
+      // Re-check right before appending: the user may have switched playback meanwhile.
+      const now = localRadioWindow.readHostQueueState(await host.player.getState());
+      const current = now && now.currentIndex >= 0 ? now.queue[now.currentIndex] : 0;
+      if (!current || !localRadioSession.ownedIds.includes(current)) { saveLocalRadioSession(); return; }
+      await host.player.addToQueue(add);
+    }
+    localRadioSession.ownedIds = [...new Set([...localRadioSession.ownedIds, ...add])].slice(-300);
+    saveLocalRadioSession();
+  } catch {
+    // Best effort: never disturb playback because the window could not be updated.
+  } finally {
+    localRadioTicking = false;
+    if (localRadioAgain) {
+      localRadioAgain = false;
+      setTimeout(() => { void tickLocalRadioWindow(); }, 250);
+    }
+  }
+}
+
+function startLocalRadioWindow() {
+  if (!localRadioWindow || !localRadioQueueEditable()) return;
+  try { host.player.onStateChange?.(() => { void tickLocalRadioWindow(); }); } catch {}
+  setInterval(() => { void tickLocalRadioWindow(); }, LOCAL_RADIO_POLL_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) void tickLocalRadioWindow(); });
+  void tickLocalRadioWindow();
 }
 
 function showDetailStatus(message, error = false) {
@@ -143,10 +293,36 @@ function setTheme(theme) {
   document.documentElement.dataset.dailyTheme = theme === 'light' ? 'light' : 'dark';
 }
 
+let feedbackTimer = 0;
+function placeFeedback() {
+  feedback.style.top = '';
+  if (feedback.hidden || window.innerWidth > 640) return;
+  const anchor = document.querySelector('.connection') || document.querySelector('.daily-heading');
+  if (!anchor) return;
+  const rect = anchor.getBoundingClientRect();
+  // On a narrow screen the title sits against the top edge, so drop the toast under the connection card.
+  if (rect.bottom > 8 && rect.top < window.innerHeight - 24) {
+    const top = Math.round(rect.bottom + 8);
+    const maxTop = Math.max(12, window.innerHeight - feedback.offsetHeight - 12);
+    feedback.style.top = Math.min(top, maxTop) + 'px';
+  }
+}
+window.addEventListener('resize', placeFeedback);
+window.addEventListener('scroll', placeFeedback, { passive: true });
 function alertStatus(message = '', state = '') {
+  clearTimeout(feedbackTimer);
   feedback.dataset.state = state;
   feedback.hidden = !message;
   feedback.textContent = message;
+  placeFeedback();
+  if (!message) return;
+  // Progress stays until the result replaces it. Result text can also end with an ellipsis.
+  if (state === 'pending') return;
+  const ms = state === 'error' ? 7000 : 3600;
+  feedbackTimer = setTimeout(() => {
+    feedback.hidden = true;
+    feedback.textContent = '';
+  }, ms);
 }
 
 function formatDay(day) {
@@ -307,12 +483,15 @@ function trackRow(song, index, playOnSpeaker, catalogTrack = false) {
   control.className = 'track-action';
   const actions = document.createElement('div');
   actions.className = 'actions';
-  for (const [label, play] of [['本地播放', () => playLibraryInBrowser(song, catalogTrack)], ['音箱播放', playOnSpeaker]]) {
+  for (const [label, iconName, play] of [
+    ['本地播放', 'play', () => playLibraryInBrowser(song, catalogTrack)],
+    ['音箱播放', 'cast', playOnSpeaker],
+  ]) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'action';
-    button.textContent = label;
     button.setAttribute('aria-label', label + '《' + song.title + '》');
+    setIconButton(button, iconName, label);
     button.addEventListener('click', play);
     actions.append(button);
   }
@@ -320,7 +499,127 @@ function trackRow(song, index, playOnSpeaker, catalogTrack = false) {
   return row;
 }
 
+/* Daily recommendation history: snapshots are kept on the plugin side for 30 days. */
+const dailyHistory = get('daily-history');
+const dailyHistoryDay = get('daily-history-day');
+const dailyHistoryBack = get('daily-history-back');
+const historyBanner = get('history-banner');
+let dailyHistoryDays = [];
+let historyDay = '';
+let historySongs = [];
+let historyError = '';
+let historyRequest = 0;
+const viewingHistory = () => source === 'netease' && !!historyDay;
+
+function shortDay(day) {
+  return day.replace(/^(\d{4})-(\d{2})-(\d{2})$/, (_, y, m, d) => `${Number(m)} 月 ${Number(d)} 日`);
+}
+
+async function loadDailyHistoryDays() {
+  if (!data?.netease?.authorized) {
+    dailyHistoryDays = [];
+    historyDay = '';
+    renderDailyHistoryControl();
+    return;
+  }
+  try {
+    const result = await host.apiGet('/netease/daily/history');
+    dailyHistoryDays = Array.isArray(result?.days) ? result.days.filter(entry => /^\d{4}-\d{2}-\d{2}$/.test(entry?.day)) : [];
+  } catch {
+    dailyHistoryDays = [];
+  }
+  if (historyDay && !dailyHistoryDays.some(entry => entry.day === historyDay)) {
+    historyDay = '';
+    historySongs = [];
+  }
+  renderDailyHistoryControl();
+  if (source === 'netease' || source === 'nas') renderTracks();
+}
+
+function renderDailyHistoryControl() {
+  const visible = source === 'netease' && dailyHistoryDays.length > 0;
+  dailyHistory.hidden = !visible;
+  if (!visible) return;
+  const options = [new Option('今日', ''), ...dailyHistoryDays.map(entry =>
+    new Option(shortDay(entry.day) + ' · ' + entry.count + ' 首', entry.day))];
+  dailyHistoryDay.replaceChildren(...options);
+  dailyHistoryDay.value = historyDay;
+  dailyHistoryBack.hidden = !historyDay;
+}
+
+async function selectHistoryDay(day) {
+  const request = ++historyRequest;
+  historyDay = day;
+  historyError = '';
+  historySongs = [];
+  renderDailyHistoryControl();
+  if (!day) {
+    renderTracks();
+    return;
+  }
+  historyBanner.hidden = false;
+  historyBanner.textContent = '正在读取 ' + formatDay(day) + ' 的每日推荐…';
+  try {
+    const result = await host.apiGet('/netease/daily/history/detail?day=' + encodeURIComponent(day));
+    if (request !== historyRequest) return;
+    historySongs = (result?.songs || []).map(song => ({ ...song, sourceId: song.id, historyTrack: true }));
+  } catch (error) {
+    if (request !== historyRequest) return;
+    historyError = searchFailure(error, '这一天的每日推荐读取失败，请稍后再试。');
+  }
+  renderTracks();
+}
+
+dailyHistoryDay.addEventListener('change', () => { void selectHistoryDay(dailyHistoryDay.value); });
+dailyHistoryBack.addEventListener('click', () => { void selectHistoryDay(''); });
+
+function renderHistoryTracks() {
+  renderDailyHistoryControl();
+  const songs = historySongs;
+  tracks.hidden = !songs.length;
+  empty.hidden = songs.length > 0;
+  loginLink.hidden = true;
+  retry.hidden = true;
+  // The selected date is already shown in the day dropdown, so the success
+  // state only reports the count on the shared meta row. Loading and error
+  // messages still use the banner.
+  historyBanner.hidden = !historyError;
+  historyBanner.dataset.state = historyError ? 'error' : '';
+  historyBanner.textContent = historyError;
+  listInfo.hidden = !!historyError || !songs.length;
+  if (!listInfo.hidden) listInfo.textContent = songs.length + ' 首 · 历史记录';
+  if (!songs.length && !historyError) emptyMessage.textContent = '这一天没有保存每日推荐。';
+  const fragment = document.createDocumentFragment();
+  for (const [index, song] of songs.entries()) {
+    fragment.append(trackRow(song, index, () => playHistoryOnSpeaker(song.id), false));
+  }
+  rows.replaceChildren(fragment);
+  updateButtons();
+}
+
+function playHistoryOnSpeaker(songId) {
+  const day = historyDay;
+  void operation('正在投放 ' + shortDay(day) + ' 的每日推荐…', async () => {
+    const result = await host.apiPost('/netease/daily/history/play', { day, ...(songId !== undefined && { songId }) });
+    if (!result.accepted) throw new Error(result.error);
+    closeWebPlayer();
+    const current = result.currentSong;
+    alertStatus(current?.title ? (result.speaker || '音箱') + '正在播放《' + current.title + '》。'
+      : '已将 ' + shortDay(day) + ' 的每日推荐发送到' + (result.speaker || '音箱') + '。');
+  }, error => searchFailure(error, '投放失败，请查看智能音箱是否在线，再重试。'));
+}
+
 function renderTracks() {
+  historyBanner.hidden = true;
+  if (source !== 'netease') dailyHistory.hidden = true;
+  else renderDailyHistoryControl();
+  if (viewingHistory()) {
+    panel.hidden = false;
+    ownPanel.hidden = true;
+    radioPanel.hidden = true;
+    renderHistoryTracks();
+    return;
+  }
   panel.hidden = isPlaylistSource() || source === 'radio';
   ownPanel.hidden = !isPlaylistSource();
   radioPanel.hidden = source !== 'radio';
@@ -334,7 +633,11 @@ function renderTracks() {
   empty.hidden = songs.length > 0;
   listInfo.hidden = !list?.date || !songs.length;
   if (!listInfo.hidden) {
-    listInfo.textContent = (list.date === data.day ? '今日歌单' : `上次更新于 ${formatDay(list.date)}`) + ` · ${songs.length} 首`
+    // When the history dropdown is visible it already says 今日, so the
+    // redundant 今日歌单 prefix is dropped; otherwise keep the original text.
+    const dropdownShowsToday = source === 'netease' && !dailyHistory.hidden;
+    const prefix = list.date === data.day ? (dropdownShowsToday ? '' : '今日歌单 · ') : `上次更新于 ${formatDay(list.date)} · `;
+    listInfo.textContent = prefix + `${songs.length} 首`
       + (source === 'netease' ? ' · 播完接私人漫游' : '');
   }
   if (list) {
@@ -353,14 +656,13 @@ function renderTracks() {
 
 function render() {
   const online = data.netease;
-  dateHeading.textContent = formatDay(data.day);
   cloudText.textContent = !online.authorized ? '网易云未登录'
     : online.issue ? '每日推荐暂不可用'
     : online.songs.length && online.date === data.day ? '网易云已连接' : '网易云已登录';
   signal.dataset.state = online.issue ? 'issue' : online.authorized ? 'active' : '';
   voiceText.textContent = data.voiceConnected ? '说「小爱同学，放歌」播放每日推荐，开启一天精彩。'
     : '语音监听暂未连接。歌单就绪后，可从这里直接投放到音箱。';
-  loginButton.textContent = online.authorized ? '重新扫码' : '扫码登录';
+  loginButton.querySelector('.action-label').textContent = online.authorized ? '重新扫码' : '扫码登录';
   loginLink.hidden = true;
   retry.hidden = true;
   renderTracks();
@@ -370,7 +672,8 @@ function render() {
 function hostListEnabled() {
   if (busy || playingPlaylist) return false;
   if (isPlaylistSource()) return !playlistsSelect.disabled && !!Number(playlistsSelect.value);
-  if (source === 'radio') return false;
+  if (source === 'radio') return !!data?.netease.authorized && !loadingRadio;
+  if (viewingHistory()) return !!historySongs.length;
   return !!data?.[source]?.songs?.length && (source !== 'netease' || data.netease.authorized);
 }
 
@@ -380,9 +683,9 @@ function updateButtons() {
   playButton.disabled = busy || (isPlaylistSource()
     ? playlistsSelect.disabled || loadingPlaylists || playingPlaylist
     : source === 'radio' ? !data?.netease.authorized || loadingRadio
+      : viewingHistory() ? !historySongs.length
       : !data?.[source]?.songs.length || (source === 'netease' && !data.netease.authorized));
   hostPlayButton.disabled = !hostListEnabled();
-  hostPlayButton.hidden = source === 'radio';
   const unavailable = !data?.netease.authorized;
   const selectionActive = syncMode === 'selected';
   searchKeyword.disabled = unavailable;
@@ -406,7 +709,7 @@ function showSearchStatus(message, isError = false) {
 function setSearchExpanded(expanded) {
   searchPopover.hidden = !expanded;
   searchToggle.setAttribute('aria-expanded', String(expanded));
-  searchToggle.textContent = expanded ? '收起结果' : '展开结果';
+  searchToggle.querySelector('.action-label').textContent = expanded ? '收起结果' : '展开结果';
 }
 
 searchToggle.addEventListener('click', () => setSearchExpanded(searchPopover.hidden));
@@ -537,8 +840,8 @@ function renderSearchResults(append = false) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'action';
-        button.textContent = label;
         button.setAttribute('aria-label', target === 'speaker' ? '在音箱播放' + song.title : '播放' + song.title);
+        setIconButton(button, target === 'speaker' ? 'cast' : 'play', label);
         button.addEventListener('click', () => playSearchResult(song, target, button));
         actions.append(button);
       }
@@ -656,6 +959,8 @@ async function playInBrowser(song, catalogTrack = false) {
     if (!result.songId) throw new Error(result.error);
     closeWebPlayer();
     await host.player.setQueue([result.songId], { startIndex: 0 });
+    // A roaming song played locally starts a local roaming session that keeps sliding.
+    if (!catalogTrack && source === 'radio') rememberLocalRadioSession([result.songId]);
     return true;
   }
   if (!result.url) throw new Error(result.error);
@@ -810,24 +1115,110 @@ function buildSyncPlaylistItem(list) {
   text.className = 'sync-copy';
   text.append(name, meta);
   label.append(coverThumbnail(list.cover, 'sync-cover'), text);
-  const nameInput = document.createElement('input');
-  nameInput.type = 'text';
-  nameInput.className = 'sync-name-input';
-  nameInput.value = syncNames[list.id] || '';
-  nameInput.placeholder = '自定义名称';
-  nameInput.maxLength = 100;
-  nameInput.disabled = syncMode === 'off' || (syncMode === 'selected' && !checkbox.checked);
-  nameInput.setAttribute('aria-label', '自定义「' + list.name + '」同步到 Songloft 的名称');
-  nameInput.title = '同步到 Songloft 时使用的歌单名称';
-  nameInput.addEventListener('input', () => {
-    const value = nameInput.value.trim();
-    if (value) syncNames[list.id] = value;
-    else delete syncNames[list.id];
-    syncDirty = true;
-    updateButtons();
-  });
-  item.append(checkbox, label, nameInput);
+  const slot = document.createElement('span');
+  slot.className = 'sync-name-slot';
+  item.append(checkbox, label, slot);
+  const enabled = syncMode === 'all' || (syncMode === 'selected' && checkbox.checked);
+  if (enabled) renderSyncNameSlot(slot, list, syncNameEditing === list.id);
   return item;
+}
+
+/* Custom sync name: hidden until the row is enabled; a pencil (or the saved name) opens the editor. */
+let syncNameEditing = null;
+
+function stopRowToggle(event) {
+  event.stopPropagation();
+}
+
+function renderSyncNameSlot(slot, list, editing) {
+  slot.replaceChildren();
+  slot.classList.toggle('is-editing', editing);
+  const label = '自定义「' + list.name + '」同步到 Songloft 的名称';
+  if (editing) {
+    const before = syncNames[list.id] || '';
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'sync-name-input';
+    nameInput.value = before;
+    nameInput.placeholder = '自定义名称';
+    nameInput.maxLength = 100;
+    nameInput.setAttribute('aria-label', label);
+    nameInput.title = '同步到 Songloft 时使用的歌单名称';
+    let cancelled = false;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (syncNameEditing === list.id) syncNameEditing = null;
+      renderSyncNameSlot(slot, list, false);
+    };
+    nameInput.addEventListener('input', () => {
+      if (cancelled) return;
+      const value = nameInput.value.trim();
+      if (value) syncNames[list.id] = value;
+      else delete syncNames[list.id];
+      syncDirty = true;
+      updateButtons();
+    });
+    nameInput.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        nameInput.blur();
+      } else if (event.key === 'Escape' || event.key === 'Esc') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelled = true;
+        nameInput.value = before;
+        if (before) syncNames[list.id] = before;
+        else delete syncNames[list.id];
+        updateButtons();
+        // Some environments blur the input before delivering Escape; refresh the slot even if blur already closed it.
+        if (!closed) nameInput.blur();
+        closed = true;
+        if (syncNameEditing === list.id) syncNameEditing = null;
+        renderSyncNameSlot(slot, list, false);
+      }
+    });
+    nameInput.addEventListener('blur', () => {
+      close();
+    });
+    nameInput.addEventListener('click', stopRowToggle);
+    nameInput.addEventListener('mousedown', stopRowToggle);
+    slot.append(nameInput);
+    requestAnimationFrame(() => {
+      if (closed) return;
+      nameInput.focus();
+      const end = nameInput.value.length;
+      try { nameInput.setSelectionRange(end, end); } catch { /* ignore */ }
+    });
+    return;
+  }
+  const custom = syncNames[list.id] || '';
+  const open = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    syncNameEditing = list.id;
+    renderSyncNameSlot(slot, list, true);
+  };
+  if (custom) {
+    const text = document.createElement('button');
+    text.type = 'button';
+    text.className = 'sync-name-custom';
+    text.textContent = custom;
+    text.title = custom;
+    text.setAttribute('aria-label', label + '：' + custom);
+    text.addEventListener('click', open);
+    slot.append(text);
+  }
+  const pencil = document.createElement('button');
+  pencil.type = 'button';
+  pencil.className = 'sync-name-edit';
+  pencil.append(lucideIcon('pencil'));
+  pencil.setAttribute('aria-label', label);
+  pencil.title = '自定义同步名称';
+  pencil.addEventListener('click', open);
+  pencil.addEventListener('mousedown', stopRowToggle);
+  slot.append(pencil);
 }
 
 function fillSyncColumn(panel, lists) {
@@ -940,17 +1331,14 @@ syncSave.addEventListener('click', () => {
     const sync = result?.playlistSync || {};
     renderSyncSelection();
     if (syncMode === 'off') {
-      setSyncStatus('已暂停歌单同步。');
       alertStatus('已暂停歌单同步。');
       return;
     }
     if (syncMode === 'selected' && !ids.length) {
-      setSyncStatus('已保存。当前不会同步任何歌单。');
       alertStatus('已保存。当前不会同步任何歌单。');
       return;
     }
     if (sync.error && sync.error !== 'nothing_selected' && sync.error !== 'sync_paused') {
-      setSyncStatus('同步失败：' + sync.error, true);
       alertStatus('同步失败：' + sync.error, 'error');
       return;
     }
@@ -958,19 +1346,16 @@ syncSave.addEventListener('click', () => {
       const message = '同步完成 ' + (sync.synced || 0) + '/' + (sync.total || 0)
         + '，失败 ' + sync.failed.length + '：' + sync.failed.slice(0, 3).join('、')
         + (sync.failed.length > 3 ? '…' : '');
-      setSyncStatus(message, true);
       alertStatus(message, 'error');
       return;
     }
     const message = syncMode === 'all'
       ? '已同步全部 ' + (sync.synced || sync.total || 0) + ' 个歌单到 Songloft。'
       : '已同步 ' + (sync.synced || ids.length) + ' 个歌单到 Songloft。';
-    setSyncStatus(message);
     alertStatus(message);
   }, error => {
-    const message = searchFailure(error, '保存或同步失败，请稍后重试。');
-    setSyncStatus(message, true);
-    return message;
+    renderSyncSelection();
+    return searchFailure(error, '保存或同步失败，请稍后重试。');
   });
 });
 
@@ -983,6 +1368,7 @@ async function load() {
   void loadPlaylists();
   if (result.netease.authorized) void loadSyncSettings();
   if (source === 'radio') void loadRadioTracks();
+  void loadDailyHistoryDays();
 }
 
 function showPlaylistStatus(message, error = false) {
@@ -1174,7 +1560,7 @@ async function operation(message, fn, errorText) {
   if (busy) return;
   busy = true;
   updateButtons();
-  alertStatus(message);
+  alertStatus(message, 'pending');
   try {
     await fn();
   } catch (error) {
@@ -1243,6 +1629,7 @@ async function loadRadioTracks(force = false) {
     radioInfo.textContent = songs.length ? `接下来 · ${songs.length} 首 · 播完自动更新`
       : '私人漫游暂时没有可播歌曲。';
     radioLoadedAt = Date.now();
+    void tickLocalRadioWindow();
   } catch (error) {
     if (request === radioRequest) radioInfo.textContent = searchFailure(error, '暂时无法读取私人漫游。');
   } finally {
@@ -1287,17 +1674,24 @@ async function playCurrentListOnHost() {
   await operation('正在准备整单到本地…', async () => {
     const plan = isPlaylistSource()
       ? await host.apiPost('/netease/playlists/host-queue', { id: Number(playlistsSelect.value) })
-      : await host.apiPost('/manage/host-queue', { source });
+      : source === 'radio'
+        ? await host.apiPost('/netease/radio/host-queue', { start: true })
+        : viewingHistory()
+          ? await host.apiPost('/netease/daily/history/host-queue', { day: historyDay })
+          : await host.apiPost('/manage/host-queue', { source });
     if (!plan?.songIds?.length && plan?.mode !== 'playlist') throw new Error(plan?.error || 'empty_queue');
     if (hostPlayerAvailable()) {
       closeWebPlayer();
       await playHostPlan(plan);
+      if (source === 'radio') rememberLocalRadioSession(plan.songIds);
+      if (source === 'radio') void loadRadioTracks(true);
       alertStatus('已在本地播放器开始播放整单。');
       return;
     }
     // Host player unavailable (e.g. phone browser): fall back to sequential
     // in-tab playback using the queue metadata returned by the backend.
     const started = await playLocalQueue(plan.songs);
+    if (source === 'radio') void loadRadioTracks(true);
     alertStatus(started ? '开始在网页上连播整单。' : '点击本地播放器上的播放按钮继续。');
   }, error => searchFailure(error, '整单本地播放失败，请稍后重试。'));
 }
@@ -1306,8 +1700,47 @@ hostPlayButton.addEventListener('click', () => { void playCurrentListOnHost(); }
 playButton.addEventListener('click', () => {
   if (isPlaylistSource()) return playOwnPlaylist();
   if (source === 'radio') return playRadio();
+  if (viewingHistory()) return playHistoryOnSpeaker();
   return playRecommended(source);
 });
+
+
+function detailSongActions(song) {
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  const play = document.createElement('button');
+  play.type = 'button';
+  play.className = 'action';
+  play.setAttribute('aria-label', '本地播放《' + song.title + '》');
+  setIconButton(play, 'play', '本地播放');
+  play.addEventListener('click', () => playLibraryInBrowser(song, false));
+  const speaker = document.createElement('button');
+  speaker.type = 'button';
+  speaker.className = 'action';
+  speaker.setAttribute('aria-label', '在音箱播放《' + song.title + '》');
+  setIconButton(speaker, 'cast', '音箱播放');
+  speaker.addEventListener('click', () => playDetailSongOnSpeaker(song, speaker));
+  actions.append(play, speaker);
+  return actions;
+}
+
+async function playDetailSongOnSpeaker(song, button) {
+  if (playRequestRunning) return;
+  playRequestRunning = true;
+  button.disabled = true;
+  showDetailStatus('正在准备《' + song.title + '》…');
+  try {
+    const result = await host.apiPost('/netease/play', { id: song.id, target: 'speaker', track: song });
+    if (!result.accepted) throw new Error(result.error);
+    closeWebPlayer();
+    showDetailStatus((result.speaker || '小米音箱') + '正在播放《' + result.currentSong.title + '》。');
+  } catch (error) {
+    showDetailStatus(searchFailure(error, '音箱播放失败，请稍后重试。'), true);
+  } finally {
+    button.disabled = false;
+    playRequestRunning = false;
+  }
+}
 
 async function openAlbumDetail(id) {
   if (!id) return;
@@ -1336,12 +1769,7 @@ async function openAlbumDetail(id) {
       meta.className = 'search-meta';
       meta.textContent = [song.artist, formatTime(song.duration)].filter(Boolean).join(' · ');
       text.append(meta);
-      const play = document.createElement('button');
-      play.type = 'button';
-      play.className = 'action';
-      play.textContent = '本地播放';
-      play.addEventListener('click', () => playLibraryInBrowser(song, false));
-      item.append(text, play);
+      item.append(text, detailSongActions(song));
       list.append(item);
     }
     detailBody.replaceChildren(list);
@@ -1412,12 +1840,7 @@ async function openArtistDetail(id) {
         meta.className = 'search-meta';
         appendSearchMetaLinks(meta, song);
         text.append(meta);
-        const play = document.createElement('button');
-        play.type = 'button';
-        play.className = 'action';
-        play.textContent = '本地播放';
-        play.addEventListener('click', () => playLibraryInBrowser(song, false));
-        item.append(text, play);
+        item.append(text, detailSongActions(song));
         songs.append(item);
       }
       fragment.append(songs);
@@ -1555,6 +1978,12 @@ dialog.addEventListener('close', () => {
 });
 retry.addEventListener('click', openPage);
 
+sources?.addEventListener('scroll', updateSourcesFade, { passive: true });
+window.addEventListener('resize', updateSourcesFade);
+if (typeof ResizeObserver === 'function' && sources) new ResizeObserver(updateSourcesFade).observe(sources);
+requestAnimationFrame(updateSourcesFade);
+
 setTheme(host?.getTheme() ?? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
 host?.onThemeChange(setTheme);
 void openPage();
+startLocalRadioWindow();

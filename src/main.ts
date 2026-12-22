@@ -3,13 +3,18 @@ import {
 } from './selection.mjs';
 import {
   artistPortraits, cloudPlaylistLibrary, cloudStatus, filterPlayableTracks, findCloudVoiceSong, initCloud,
-  listCloudPlaylists, loadAlbum, loadArtist, loadCloudPlaylist, loadCloudTrack, listRadioSongs, maintainCloud,
-  nextRadioSong, pollCloudLogin, prepareCloud,
+  listCloudPlaylists, loadAlbum, loadArtist, loadCloudPlaylist, loadCloudTrack, listRadioSongs, loadNextRadioBatch, maintainCloud,
+  nextRadioSong, pollCloudLogin, prepareCloud, rememberDailySongs, dailyHistoryList, dailyHistoryDetail,
   resolveCloudUrl, resolveSearchStream, resolveSearchStreams, resolveSearchUrl, searchCloud, searchCloudAlbums,
   searchCloudArtists, startCloudLogin, withCloudDeadline,
 } from './cloud.ts';
 import { chooseHostQueuePlan } from './host-queue.mjs';
+import { ensureHostKeepAlive } from './keepalive.ts';
+import {
+  classifyRadioPlayEvent, parseMiotPlayerStatus, shouldContinueRadio,
+} from './radio-continue.mjs';
 import { musicUrl, NeteaseError } from './netease.mjs';
+import { isHistoryDay } from './daily-history.mjs';
 import { playlistPreferences, shouldSyncPlaylist } from './playlist-preferences.mjs';
 import {
   normalizeSelectedIds, ownPlaylistDescription, ownPlaylistName, SYNC_SELECTION_KEY,
@@ -64,6 +69,14 @@ const newest = new Map<string, number>();
 const preparedPlaylists = new Map<number, Promise<{ id: number; songs: Map<number, number> }>>();
 let queuePlayback = Promise.resolve();
 let managedQueueSupport: { expires: number; value: boolean } | undefined;
+type RadioSpeakerSession = {
+  playlistId: number;
+  songIds: number[];
+  account_id: string;
+  device_id: string;
+};
+let radioSpeakerSession: RadioSpeakerSession | undefined;
+let radioContinueTask: Promise<void> | undefined;
 type PlaylistSyncStatus = { running: boolean; total: number; synced: number; failed: string[]; reasons: Record<string, number>; error: string };
 const emptyPlaylistSync = (): PlaylistSyncStatus => ({ running: false, total: 0, synced: 0, failed: [], reasons: {}, error: '' });
 let playlistSync = emptyPlaylistSync();
@@ -272,6 +285,16 @@ function castManagedQueue(host: string, token: string, target: Target, queue: ty
     const result = await startSpeaker(host, token, target, queueId, songIds[0], mode);
     const currentSong = result.data?.current_song;
     if (currentSong?.id !== songIds[0]) throw new NeteaseError('speaker_track_mismatch');
+    if (queue.key === RADIO_QUEUE.key) {
+      radioSpeakerSession = {
+        playlistId: queueId,
+        songIds,
+        account_id: target.account_id,
+        device_id: target.device_id,
+      };
+    } else {
+      radioSpeakerSession = undefined;
+    }
     return currentSong;
   });
   queuePlayback = operation.then(() => {}, () => {});
@@ -516,6 +539,63 @@ async function hostQueueForAlbum(id: number) {
   };
 }
 
+/**
+ * Local-player sliding window for private FM. Marks roaming songs already in
+ * the client queue as handed out (consuming them from the plugin's roaming
+ * list, so they are not offered again after the page removes them), then hands
+ * out up to `need` fresh roaming songs, pulling the next batch when the current
+ * one runs out. Does not touch the speaker continuation.
+ */
+async function localRadioWindowSongs(knownIds: number[], queuedIds: number[], need: number, apply = true) {
+  const upcoming = await listRadioSongs();
+  const listedIds = upcoming.length ? await saveAccountTracks(upcoming) : [];
+  const known = new Set(knownIds);
+  const queued = new Set(queuedIds);
+  // Probe (apply=false): only report which roaming songs are waiting, so the page can
+  // decide whether the host queue is roaming before anything is consumed.
+  if (!apply) return { songIds: [] as number[], listedIds };
+  let leading = 0;
+  while (leading < listedIds.length && known.has(listedIds[leading])) leading++;
+  if (leading > 0) {
+    for (let i = 0; i < leading; i++) await nextRadioSong(upcoming[i].id);
+  } else if (queuedIds.length === 1) {
+    // A single roaming song played locally may sit in the middle of the list;
+    // continue after it, the same way picking it for the speaker does.
+    const at = listedIds.indexOf(queuedIds[0]);
+    if (at > 0) await nextRadioSong(upcoming[at].id);
+  }
+  const songs: number[] = [];
+  for (let guard = 0; songs.length < need && guard < need + 3; guard++) {
+    const song = await nextRadioSong();
+    if (!song) break;
+    const [id] = await saveAccountTracks([song]);
+    if (!id || queued.has(id) || songs.includes(id)) continue;
+    songs.push(id);
+  }
+  return { songIds: songs, listedIds };
+}
+
+async function hostQueueForRadio(start = false, songId?: number) {
+  let tracks: Awaited<ReturnType<typeof listRadioSongs>>;
+  if (start) {
+    // Explicit "play from here" consumes the selected radio entry, just like the
+    // speaker queue path, so the next batch does not replay it.
+    const song = await nextRadioSong(songId);
+    if (!song) throw new NeteaseError('radio_no_full_audio');
+    tracks = [song, ...await listRadioSongs().catch(() => [])];
+  } else {
+    // Refreshing the host queue must not consume or replay radio tracks. It only
+    // mirrors the entries that are still upcoming.
+    tracks = await listRadioSongs();
+  }
+  const songIds = tracks.length ? await saveAccountTracks(tracks) : [];
+  return {
+    ...chooseHostQueuePlan({ songIds }),
+    songs: tracks.map((track, index) => ({ id: songIds[index], title: track.title, artist: track.artist })),
+    ...(start && songIds.length ? { startIndex: 0 } : {}),
+  };
+}
+
 async function resolveSpeaker() {
   const { host, token } = await hostSession();
   const response = await api(host, token, MIOT + '/mina/devices', undefined, 'GET');
@@ -601,6 +681,10 @@ async function managementData() {
   const [onlineSongs, nasSongs] = await Promise.all([
     read(netease.playlistId, true), read(nas?.playlistId),
   ]);
+  // Fallback snapshot for days when the daily list was already cached and not refetched.
+  if (netease.authorized && netease.date && onlineSongs.some(song => song.sourceId)) {
+    void rememberDailySongs(netease.date, onlineSongs.filter(song => song.sourceId));
+  }
   return {
     day: recommendationDay(Date.now()), voiceConnected: !!healthySince,
     netease: { ...netease, songs: onlineSongs, playlistId: netease.playlistId },
@@ -731,6 +815,82 @@ function reply(data: unknown, status = 200) {
   return { statusCode: status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }, body: JSON.stringify(data) };
 }
 
+async function fetchRadioSpeakerStatus(session: RadioSpeakerSession) {
+  const { host, token } = await hostSession();
+  const path = MIOT + '/player/status?account_id=' + encodeURIComponent(session.account_id)
+    + '&device_id=' + encodeURIComponent(session.device_id);
+  const result = await api(host, token, path, undefined, 'GET');
+  return parseMiotPlayerStatus(result);
+}
+
+async function continueRadioSpeaker() {
+  if (radioContinueTask) return radioContinueTask;
+  const session = radioSpeakerSession;
+  if (!session) return;
+  // Claim the session immediately so overlapping finish events cannot double-fetch.
+  radioSpeakerSession = undefined;
+  radioContinueTask = (async () => {
+    try {
+      if (await supportsNetEaseQueue()) {
+        // miot managedQueue / next-netease-fm owns continuation when available.
+        return;
+      }
+      const tracks = await loadNextRadioBatch();
+      if (!tracks.length) {
+        songloft.log.info('[私人漫游] 音箱续播：下一批为空，停止');
+        return;
+      }
+      const { host, token } = await hostSession();
+      const songIds = await saveAccountTracks(tracks);
+      if (!songIds.length) return;
+      const queueId = await updateManagedQueue(RADIO_QUEUE, songIds);
+      const result = await startSpeaker(
+        host, token,
+        { account_id: session.account_id, device_id: session.device_id },
+        queueId, songIds[0], 'order',
+      );
+      const currentSong = result.data?.current_song;
+      if (currentSong?.id !== songIds[0]) throw new NeteaseError('speaker_track_mismatch');
+      radioSpeakerSession = {
+        playlistId: queueId,
+        songIds,
+        account_id: session.account_id,
+        device_id: session.device_id,
+      };
+      songloft.log.info('[私人漫游] 音箱续播：已开始下一批 ' + songIds.length + ' 首');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      songloft.log.warn('[私人漫游] 音箱续播失败：' + message);
+    }
+  })();
+  try { await radioContinueTask; }
+  finally { radioContinueTask = undefined; }
+}
+
+async function handleRadioSpeakerPlayEvent(event: {
+  type?: string;
+  source?: string;
+  song?: { id?: number; type?: string };
+}) {
+  const session = radioSpeakerSession;
+  const action = classifyRadioPlayEvent(event, session);
+  if (action === 'clear') {
+    radioSpeakerSession = undefined;
+    return;
+  }
+  if (action !== 'check-continue' || !session) return;
+  let status = null;
+  try {
+    status = await fetchRadioSpeakerStatus(session);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    songloft.log.warn('[私人漫游] 读取音箱状态失败：' + message);
+    return;
+  }
+  if (!shouldContinueRadio({ event, session, status })) return;
+  await continueRadioSpeaker();
+}
+
 globalThis.onInit = async () => {
   generation++;
   playlist = await load<PlaylistState>(LIST_KEY);
@@ -743,6 +903,21 @@ globalThis.onInit = async () => {
     if (event.song.type === 'local' && (event.type === 'finish' || event.type === 'skip')) {
       record(event.song.id, event.type);
     }
+    void handleRadioSpeakerPlayEvent(event);
+  });
+  void ensureHostKeepAlive().then(ka => {
+    if (ka.ok) {
+      songloft.log.info(
+        ka.already
+          ? '[私人漫游] host keep-alive ok (already listed): ' + ka.plugins.join(',')
+          : '[私人漫游] host keep-alive registered: ' + ka.plugins.join(','),
+      );
+      return;
+    }
+    songloft.log.warn(
+      '[私人漫游] keep-alive self-register failed (' + ka.reason + '); '
+      + 'add "daily-recommendation" under Settings → plugin-keep-alive or speaker FM continue may miss after idle unload',
+    );
   });
   maintenance = setInterval(maintain, 60_000);
   void registerVoiceSearch();
@@ -883,6 +1058,27 @@ globalThis.onHTTPRequest = async request => {
       if (!Number.isSafeInteger(id) || id <= 0) return reply({ error: 'invalid_album' }, 400);
       return reply(await hostQueueForAlbum(id));
     }
+    if (request.path === '/netease/radio/local-window' && request.method === 'POST') {
+      const input = request.body ? parseSearchRequest(request.body) : {};
+      const ids = (value: unknown) => Array.isArray(value) && value.length <= 500
+        && value.every(id => Number.isSafeInteger(id) && (id as number) > 0) ? (value as number[]) : undefined;
+      const queuedIds = ids(input?.queuedIds ?? []);
+      const knownIds = ids(input?.knownIds ?? []);
+      const need = input?.need ?? 0;
+      const apply = input?.apply !== false;
+      if (!input || !queuedIds || !knownIds || !Number.isSafeInteger(need) || need < 0 || need > 2) {
+        return reply({ error: 'invalid_window' }, 400);
+      }
+      return reply(await localRadioWindowSongs([...new Set([...knownIds, ...queuedIds])], queuedIds, need, apply));
+    }
+    if (request.path === '/netease/radio/host-queue' && request.method === 'POST') {
+      const input = request.body ? parseSearchRequest(request.body) : {};
+      const songId = input?.songId;
+      if (!input || (songId !== undefined && (!Number.isSafeInteger(songId) || songId <= 0))) {
+        return reply({ error: 'invalid_track' }, 400);
+      }
+      return reply(await hostQueueForRadio(input.start === true, songId));
+    }
     if (request.path === '/netease/albums/play' && request.method === 'POST') {
       const id = Number(parseSearchRequest(request.body)?.id);
       if (!Number.isSafeInteger(id) || id <= 0) return reply({ error: 'invalid_album' }, 400);
@@ -957,6 +1153,42 @@ globalThis.onHTTPRequest = async request => {
       if (request.method === 'POST') syncAccountPlaylists(true);
       if (request.method === 'POST' || request.method === 'GET') return reply(playlistSync);
     }
+    if (request.path === '/netease/daily/history' && request.method === 'GET') {
+      return reply(await dailyHistoryList());
+    }
+    if (request.path === '/netease/daily/history/detail' && request.method === 'GET') {
+      const day = new URLSearchParams(request.query || '').get('day') || '';
+      if (!isHistoryDay(day)) return reply({ error: 'invalid_day' }, 400);
+      const songs = await dailyHistoryDetail(day);
+      return songs ? reply({ day, songs }) : reply({ error: 'history_not_found' }, 404);
+    }
+    if (request.path === '/netease/daily/history/host-queue' && request.method === 'POST') {
+      const day = parseSearchRequest(request.body)?.day;
+      if (!isHistoryDay(day)) return reply({ error: 'invalid_day' }, 400);
+      const songs = await dailyHistoryDetail(day);
+      if (!songs?.length) return reply({ error: 'history_not_found' }, 404);
+      const songIds = await saveAccountTracks(songs as Parameters<typeof saveAccountTracks>[0]);
+      // The in-page fallback plays /songs/<id>/play, so expose Songloft ids there.
+      return reply({
+        ...chooseHostQueuePlan({ songIds }),
+        songs: queueSongs(songs.map((song, index) => ({ ...song, id: songIds[index] }))),
+      });
+    }
+    if (request.path === '/netease/daily/history/play' && request.method === 'POST') {
+      const input = parseSearchRequest(request.body) || {};
+      const { day, songId } = input;
+      if (!isHistoryDay(day)) return reply({ error: 'invalid_day' }, 400);
+      if (songId !== undefined && (!Number.isSafeInteger(songId) || songId <= 0)) return reply({ error: 'invalid_track' }, 400);
+      const songs = await dailyHistoryDetail(day);
+      if (!songs?.length) return reply({ error: 'history_not_found' }, 404);
+      const position = songId === undefined ? 0 : songs.findIndex(song => song.id === songId);
+      if (position < 0) return reply({ error: 'history_track_unavailable' }, 409);
+      const ordered = [...songs.slice(position), ...songs.slice(0, position)];
+      return await playOnSpeaker(({ host, token, target }) =>
+        castManagedQueue(host, token, target, ACCOUNT_QUEUE,
+          () => saveAccountTracks(ordered as Parameters<typeof saveAccountTracks>[0]), 'order'),
+      await resolveSpeaker());
+    }
     if (request.path === '/netease/radio' && request.method === 'GET') {
       return reply({ songs: await listRadioSongs() });
     }
@@ -1000,6 +1232,8 @@ globalThis.onHTTPRequest = async request => {
             return saveAccountTracks([song, ...upcoming]);
           }, 'order');
         }
+        // managedQueue path: miot pulls next via next-netease-fm; do not also run fallback continue.
+        radioSpeakerSession = undefined;
         const song = await prepareRadioTrack(requestedId);
         if (!song) throw new NeteaseError('radio_no_full_audio');
         const result = await songloft.comm.call('miot', 'play-netease-radio', {

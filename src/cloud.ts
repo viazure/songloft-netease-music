@@ -3,6 +3,9 @@ import { audioUrls, beginLogin, checkLogin, createDeviceId, dailySongs, NeteaseE
   searchArtistPortrait, searchArtistsPage, searchSongs, searchSongsPage, trackDetails } from './netease.mjs';
 import { artistCreditKey, hasArtistCredit } from './artist-identity.mjs';
 import { recommendationDay } from './selection.mjs';
+import {
+  DAILY_HISTORY_KEY, dailyHistorySongs, listDailyHistoryDays, normalizeDailyHistory, recordDailySnapshot,
+} from './daily-history.mjs';
 import { voiceSongMatches } from './voice-search.mjs';
 
 const SESSION_KEY = 'netease-session-v1';
@@ -40,6 +43,42 @@ let radioQueue: { song: RadioSong; stream: Stream }[] = [];
 let radioRecent: number[] = [];
 let radioLoad: Promise<void> | undefined;
 let portraitSession: Session | undefined;
+type DailyHistory = ReturnType<typeof normalizeDailyHistory>;
+let dailyHistory: DailyHistory | undefined;
+let dailyHistoryWrite = Promise.resolve();
+
+async function loadDailyHistory() {
+  dailyHistory ??= normalizeDailyHistory(await load(DAILY_HISTORY_KEY));
+  return dailyHistory;
+}
+
+/** Snapshot today's NetEase daily recommendations; same-day calls replace the snapshot. */
+export function rememberDailySongs(day: string, songs: unknown[]) {
+  dailyHistoryWrite = dailyHistoryWrite.catch(() => {}).then(async () => {
+    const current = await loadDailyHistory();
+    const { history, changed } = recordDailySnapshot(current, day, songs, recommendationDay(Date.now()));
+    if (!changed) return;
+    await songloft.storage.set(DAILY_HISTORY_KEY, history);
+    dailyHistory = history;
+  }).catch(() => { songloft.log.warn('[每日推荐] 历史快照保存失败'); });
+  return dailyHistoryWrite;
+}
+
+export async function dailyHistoryList() {
+  await dailyHistoryWrite.catch(() => {});
+  const today = recommendationDay(Date.now());
+  const { history, changed } = recordDailySnapshot(await loadDailyHistory(), today, [], today);
+  if (changed) {
+    await songloft.storage.set(DAILY_HISTORY_KEY, history);
+    dailyHistory = history;
+  }
+  return { today, keepDays: 30, days: listDailyHistoryDays(history).filter(entry => entry.day !== today) };
+}
+
+export async function dailyHistoryDetail(day: string) {
+  await dailyHistoryWrite.catch(() => {});
+  return dailyHistorySongs(await loadDailyHistory(), day);
+}
 const artistAvatarCache = new Map<string, { url: string; until: number }>();
 let nextArtistLookupAt = 0;
 
@@ -143,6 +182,7 @@ async function updateCloud(replaceSongs: ReplaceSongs, active: Session, epoch: n
 
   const filtered = songs.filter((song, index) => urls.has(song.id) && songs.findIndex(item => item.id === song.id) === index);
   const playable = filtered.map(song => song.id);
+  if (filtered.length) void rememberDailySongs(day, filtered);
   if (list?.day === day && list.songIds.length === playable.length &&
       list.songIds.every((id, index) => id === playable[index])) {
     selectedAt = Date.now();
@@ -447,6 +487,13 @@ export async function nextRadioSong(songId?: number) {
     if (songId) throw new NeteaseError('radio_track_changed');
   }
   return undefined;
+}
+
+/** Clear leftovers already handed to the speaker, then pull a fresh personal-FM batch. */
+export async function loadNextRadioBatch() {
+  radioQueue = [];
+  radioLoad = undefined;
+  return listRadioSongs();
 }
 
 export async function resolveSearchStreams(ids: number[]) {

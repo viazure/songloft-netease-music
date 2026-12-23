@@ -38,14 +38,62 @@ test('tops up to two songs after the current one while it is still playing', () 
 });
 
 test('a single locally played roaming song asks for two following songs', () => {
+  // Playing one roaming song locally records the session (rememberLocalRadioSession).
   const plan = planLocalRadioWindow({
     host: snap([10], 0),
-    session: { active: false, ownedIds: [] },
-    upcomingIds: [10, 11, 12],
+    session: { active: true, ownedIds: [10] },
+    upcomingIds: [11, 12],
   });
   assert.equal(plan.active, true);
-  assert.equal(plan.adopt, true);
   assert.equal(plan.need, 2);
+});
+
+test('a whole-list local roaming start keeps sliding after the first song is consumed', () => {
+  const plan = planLocalRadioWindow({
+    host: snap([10, 11, 12], 0),
+    session: { active: true, ownedIds: [10, 11, 12] },
+    upcomingIds: [13, 14],
+  });
+  assert.equal(plan.active, true);
+  assert.equal(plan.need, 0);
+  const moved = planLocalRadioWindow({
+    host: snap([10, 11, 12], 1),
+    session: { active: true, ownedIds: [10, 11, 12] },
+    upcomingIds: [13, 14],
+  });
+  assert.equal(moved.active, true);
+  assert.equal(JSON.stringify(moved.removeIndexes), JSON.stringify([0]));
+});
+
+test('does not adopt a queue that this page did not start from private roaming', () => {
+  // Current song is a waiting roaming song, e.g. the same Songloft id played from 日推.
+  const currentHit = planLocalRadioWindow({
+    host: snap([11, 50, 51], 0),
+    session: { active: false, ownedIds: [] },
+    upcomingIds: [11, 12, 13],
+  });
+  assert.equal(currentHit.active, false);
+  assert.equal(currentHit.reason, 'not-roaming');
+  assert.equal(currentHit.need, 0);
+  assert.equal(JSON.stringify(currentHit.removeIndexes), JSON.stringify([]));
+
+  // Next song is a waiting roaming song.
+  const nextHit = planLocalRadioWindow({
+    host: snap([50, 12, 51], 0),
+    session: { active: false, ownedIds: [] },
+    upcomingIds: [11, 12, 13],
+  });
+  assert.equal(nextHit.active, false);
+  assert.equal(nextHit.reason, 'not-roaming');
+  assert.equal(nextHit.need, 0);
+
+  // A session that was switched away and cleared stays inactive even on a match.
+  const cleared = planLocalRadioWindow({
+    host: snap([11, 12], 0),
+    session: { active: false, ownedIds: [] },
+    upcomingIds: [12, 13],
+  });
+  assert.equal(cleared.active, false);
 });
 
 test('does not append when two songs already follow the current one', () => {

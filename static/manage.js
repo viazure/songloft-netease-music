@@ -1626,7 +1626,7 @@ async function loadRadioTracks(force = false) {
     if (!Array.isArray(songs)) throw new Error('radio_unavailable');
     radioRows.replaceChildren(...songs.map((song, index) => trackRow(song, index, () => playRadio(song.id))));
     radioTracks.hidden = !songs.length;
-    radioInfo.textContent = songs.length ? `接下来 · ${songs.length} 首 · 播完自动更新`
+    radioInfo.textContent = songs.length ? `接下来 · ${songs.length} 首`
       : '私人漫游暂时没有可播歌曲。';
     radioLoadedAt = Date.now();
     void tickLocalRadioWindow();

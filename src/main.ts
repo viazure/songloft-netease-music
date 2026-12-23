@@ -909,14 +909,14 @@ globalThis.onInit = async () => {
     if (ka.ok) {
       songloft.log.info(
         ka.already
-          ? '[私人漫游] host keep-alive ok (already listed): ' + ka.plugins.join(',')
-          : '[私人漫游] host keep-alive registered: ' + ka.plugins.join(','),
+          ? '[保活] 插件已在宿主保活名单中：' + ka.plugins.join(',')
+          : '[保活] 已把插件注册到宿主保活名单：' + ka.plugins.join(','),
       );
       return;
     }
     songloft.log.warn(
-      '[私人漫游] keep-alive self-register failed (' + ka.reason + '); '
-      + 'add "daily-recommendation" under Settings → plugin-keep-alive or speaker FM continue may miss after idle unload',
+      '[保活] 自动注册宿主保活失败（' + ka.reason + '）；'
+      + '可在设置的插件保活名单中手动加入 "daily-recommendation"，否则插件空闲被卸载后，音箱私人漫游续播可能中断',
     );
   });
   maintenance = setInterval(maintain, 60_000);

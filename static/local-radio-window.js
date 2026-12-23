@@ -66,17 +66,13 @@
     const owned = new Set(idList(session?.ownedIds));
     const upcoming = new Set(idList(upcomingIds));
     const current = host.queue[host.currentIndex];
-    if (session?.active) {
-      if (owned.has(current) || upcoming.has(current)) return { active: true, reason: 'owned' };
-      return { active: false, reason: 'switched-away' };
-    }
-    // Not started from this page: adopt only when the playing song itself is a waiting roaming song.
-    if (upcoming.has(current)) return { active: true, adopt: true, reason: 'adopted' };
-    // Whole-list local start consumes the first roaming song, so it is no longer
-    // "upcoming"; it is still roaming when the song right after it is a waiting roaming song.
-    const next = host.queue[host.currentIndex + 1];
-    if (next && upcoming.has(next)) return { active: true, adopt: true, reason: 'adopted-next' };
-    return { active: false, reason: 'not-roaming' };
+    // Only a session this page started from 私人漫游 (rememberLocalRadioSession) may be
+    // managed. Roaming songs share Songloft ids with daily recommendations and other
+    // lists, so matching the current or next song against the waiting roaming list
+    // is not proof that playback was started from 私人漫游; never adopt such a queue.
+    if (!session?.active) return { active: false, reason: 'not-roaming' };
+    if (owned.has(current) || upcoming.has(current)) return { active: true, reason: 'owned' };
+    return { active: false, reason: 'switched-away' };
   }
 
   /**
